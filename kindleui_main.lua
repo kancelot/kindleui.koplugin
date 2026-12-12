@@ -843,10 +843,10 @@ function KindleUI:lockScreenMenu()
         return {
             text = label,
             help_text = help,
-            checked_func = function() return self:isEnabled(key, true) end,
+            checked_func = function() return self:isEnabled(key, false) end,
             callback = function()
                 G_reader_settings:saveSetting("kindleui_" .. key,
-                    not self:isEnabled(key, true))
+                    not self:isEnabled(key, false))
             end,
         }
     end
@@ -996,14 +996,6 @@ function KindleUI:addToMainMenu(menu_items)
                     -- with no reader rebuild.
                 end,
                 separator = true,
-            },
-            {
-                text = _("Lock screen"),
-                -- `id` so the settings page can give this row an icon; it
-                -- keys on ids, never on titles.
-                id = "kindleui_lock_screen",
-                separator = true,
-                sub_item_table_func = function() return self:lockScreenMenu() end,
             },
             {
                 text = _("Restart KOReader"),

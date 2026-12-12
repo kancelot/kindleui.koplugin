@@ -217,10 +217,10 @@ function LockScreen:init()
     self.margin = Theme.margin()
     self.inner_w = Theme.innerW()
 
-    self.show_clock = G_reader_settings:nilOrTrue("kindleui_lock_clock")
-    self.show_date  = G_reader_settings:nilOrTrue("kindleui_lock_date")
-    self.show_lunar = G_reader_settings:nilOrTrue("kindleui_lock_lunar")
-    self.show_quote = G_reader_settings:nilOrTrue("kindleui_lock_quote")
+    self.show_clock = G_reader_settings:isTrue("kindleui_lock_clock")
+    self.show_date  = G_reader_settings:isTrue("kindleui_lock_date")
+    self.show_lunar = G_reader_settings:isTrue("kindleui_lock_lunar")
+    self.show_quote = G_reader_settings:isTrue("kindleui_lock_quote")
 
     -- Where the block sits, as one of nine cells. Bottom-left is Kindle's own
     -- and stays the default. Anything unrecognised falls back to it rather than
