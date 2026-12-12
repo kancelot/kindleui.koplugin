@@ -4786,6 +4786,7 @@ function Settings:_about()
     }
     column[#column + 1] = VerticalSpan:new{ width = Size.padding.large }
 
+    local Button = require("ui/widget/button")
     column[#column + 1] = Button:new{
         text       = GITHUB_URL_DISPLAY,
         bordersize = 0,
