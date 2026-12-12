@@ -139,15 +139,32 @@ local function toRecord(entry)
         series_name    = series_name,
         series_num     = (series_name and md.series_number ~= nil)
                             and tostring(md.series_number) or nil,
-        book_pct       = pct / 100,
+        -- Progress and recency are carried under BOTH names on purpose. The
+        -- rendering layer reads book_pct / last_read_time, but SortEngine reads
+        -- percent_finished and last_opened (see its effective_percent and the
+        -- last_opened comparator). With only the render names set, every book
+        -- compared equal and the "percent read" and "last opened" sorts silently
+        -- did nothing -- on the one shelf whose whole reason for existing was
+        -- that the Kobo plugin's own list has a single hardcoded order.
+        --
+        -- last_opened is the entry's file mtime, the same value last_read_time
+        -- already claimed: the plugin hands us no last-read date (its
+        -- kobo_metadata carries percent_read but no DateLastRead, though
+        -- KoboReader.sqlite does hold one). A real last-read sort needs the
+        -- plugin to expose it.
+        book_pct         = pct / 100,
+        percent_finished = pct / 100,
         status         = status,
         read_status    = status,
         rating         = nil,                         -- Kobo DB has no KOReader rating
         added_time     = mtime,
         last_read_time = mtime,
+        last_opened    = mtime,
         attr           = { mode = "file", size = (entry.attr and entry.attr.size) or 0,
                            modification = mtime },
-        format         = "kepub",
+        -- Uppercase for the same reason as the Kindle source: the Format
+        -- filter compares this against the picker's stored value literally.
+        format         = "KEPUB",
         kobo_book_id   = entry.kobo_book_id,
         is_kobo        = true,    -- marker: virtual record (guard file-ops in the book menu)
     }
@@ -244,6 +261,51 @@ function M.realPathForOpen(virtual_path)
     if type(vl.getRealPath) == "function" then
         local ok_r, real = pcall(function() return vl:getRealPath(virtual_path) end)
         if ok_r and type(real) == "string" and real ~= "" then return real end
+    end
+    return nil
+end
+
+-- ─── Decrypted copies (issue 546) ───────────────────────────────────────────
+-- A protected store book opens from the plugin's decrypted copy,
+-- /tmp/kobo.koplugin.cache/<ContentID>, and that is the path KOReader's
+-- history and lastfile record. The copy is gone after a restart, so Recent
+-- dropped the book and the top panel's entry went stale. The path still
+-- names the book: its ContentID maps back to the Kobo record, and opening
+-- that decrypts again, to the same path.
+
+-- contentIdFromCachePath(fp) -> the ContentID a decrypted copy's path
+-- names, or nil for any other path.
+function M.contentIdFromCachePath(fp)
+    if type(fp) ~= "string" then return nil end
+    local id = fp:match("/kobo%.koplugin%.cache/([^/]+)$")
+    return (id and id ~= "") and id or nil
+end
+
+-- The library list, held briefly: Recent can ask for several books in one
+-- build, and each listBooks reads the plugin's whole library.
+local _list_memo, _list_at = nil, 0
+local LIST_TTL = 30
+function M._dropListMemo() _list_memo, _list_at = nil, 0 end
+
+-- recordForCachePath(fp) -> a fresh copy of the Kobo record a decrypted
+-- copy's path belongs to, or nil (not a copy, no plugin, unknown book).
+function M.recordForCachePath(fp)
+    local id = M.contentIdFromCachePath(fp)
+    if not id then return nil end
+    local now = os.time()
+    local list = _list_memo
+    if not list or now - _list_at > LIST_TTL then
+        list = M.listBooks()
+        -- An empty list is not remembered: at start-up the plugin may not be
+        -- ready yet, and a held empty list would hide the books for a while.
+        if #list > 0 then _list_memo, _list_at = list, now end
+    end
+    for _i, rec in ipairs(list) do
+        if rec.kobo_book_id == id then
+            local out = {}
+            for k, v in pairs(rec) do out[k] = v end
+            return out
+        end
     end
     return nil
 end

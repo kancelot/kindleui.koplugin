@@ -40,6 +40,63 @@ D.DESC_STORE_KEY = "opds_descriptions"
 -- impossible rather than merely tested-for.
 local EXT_BY_TYPE = require("lib/bookshelf_opds_feed").TYPE_EXT
 
+-- serverFilename(remote_url, mime_type, username, password) -> filename
+--
+-- The stock OPDS browser's "Use server filenames" path does a HEAD request,
+-- preferring Content-Disposition, then a redirect location, then the URL
+-- basename.  Keep the same order and URL decoding here so a catalog behaves
+-- identically whether it is opened in the stock browser or in Bookshelf.
+function D.serverFilename(remote_url, mime_type, username, password)
+    if type(remote_url) ~= "string" or remote_url == "" then return nil end
+
+    local ok_req, http, ltn12, socket, socketutil, util = pcall(function()
+        return require("socket.http"), require("ltn12"), require("socket"),
+               require("socketutil"), require("util")
+    end)
+    if not ok_req then return nil end
+    local headers
+    local ok = pcall(function()
+        socketutil:set_timeout(socketutil.LARGE_BLOCK_TIMEOUT, socketutil.LARGE_TOTAL_TIMEOUT)
+        local _code, got = socket.skip(1, http.request{
+            url = remote_url,
+            method = "HEAD",
+            headers = { ["Accept-Encoding"] = "identity" },
+            sink = ltn12.sink.table({}),
+            user = username,
+            password = password,
+        })
+        headers = got
+    end)
+    pcall(function() socketutil:reset_timeout() end)
+
+    local filename
+    if ok and type(headers) == "table" then
+        local disposition = headers["content-disposition"]
+        if type(disposition) == "string" then
+            filename = disposition:match('filename="([^"]+)"')
+                or disposition:match("filename=([^;]+)")
+        end
+        if not filename and type(headers.location) == "string" then
+            filename = headers.location:gsub(".*/", "")
+        end
+    end
+    if not filename then
+        filename = remote_url:gsub(".*/", ""):gsub("?.*", "")
+    end
+
+    if mime_type and filename then
+        local suffix = util.getFileNameSuffix(filename)
+        local ok_registry, DocumentRegistry = pcall(require, "document/documentregistry")
+        local usable = suffix and ok_registry
+            and DocumentRegistry:hasProvider("dummy." .. suffix)
+        if not usable then
+            local ext = EXT_BY_TYPE[mime_type]
+            if ext then filename = filename .. "." .. ext end
+        end
+    end
+    return filename ~= "" and util.urlDecode(filename) or nil
+end
+
 -- destinationDir(read_setting) -> dir|nil
 --
 -- read_setting is a function(key) -> value, closure-injected the same way
@@ -97,15 +154,19 @@ end
 --
 -- rec: the Bookshelf-shaped OPDS record (bookshelf_opds_feed.mapEntries'
 -- output) -- only rec.title / rec.display_title / rec.author are read. acq: the chosen
--- acquisition link ({ type, href, title }). Pure: no path, no
--- sanitisation -- the caller runs util.getSafeFilename(name, dir) once it
--- has picked dest_path's directory, keeping this half testable without a
--- filesystem.
+-- acquisition link ({ type, href, title }). Still pure -- no path, no
+-- filesystem -- so this half stays testable headless; the caller runs
+-- util.getSafeFilename(name, dir) once it has picked dest_path's directory,
+-- for the length limit and the filesystem-specific pass.
 --
--- Extension: EXT_BY_TYPE keyed on acq.type; failing that, the acquisition
--- URL's own path suffix when it looks like a short extension (a dot
--- followed by 1-4 word characters at the end of the path, query/fragment
--- stripped); failing that, ".bin".
+-- Extension, in KOReader's own browser's order (OPDSBrowser.getFiletype):
+-- the acquisition URL's own path suffix when KOReader can open that kind of
+-- file; failing that, EXT_BY_TYPE keyed on acq.type; failing that, the
+-- path's suffix when it looks like a short extension (a dot followed by 1-4
+-- word characters at the end of the path, query/fragment stripped); failing
+-- that, ".bin". The link's suffix comes first because a type can be less
+-- specific than the file: a comics catalog serves its CBZs as
+-- application/zip, and saved as .zip they never showed as comics (#592).
 function D.filenameFor(rec, acq)
     local title = rec and (rec.title or rec.display_title)
     if type(title) ~= "string" or title == "" then title = "book" end
@@ -118,25 +179,44 @@ function D.filenameFor(rec, acq)
     -- different name (#336). Only a real author string prefixes -- a feed that
     -- hands back the OPDS 1.x { name = ... } table must not stringify into the
     -- filename.
-    -- Residual divergence, deliberately not chased here: the stock browser runs
-    -- replaceAllInvalidChars BEFORE getSafeFilename, so on a filesystem that is
-    -- neither vfat nor Android (where getSafeFilename only replaces slashes) a
-    -- title containing ':' still differs. Both dominant device families mount
-    -- the download dir vfat, where the two agree.
     local author = rec and rec.author
     if type(author) == "string" and author ~= "" then
         title = author .. " - " .. title
     end
 
-    local mtype = acq and acq.type
-    local ext = (type(mtype) == "string") and EXT_BY_TYPE[mtype] or nil
-    if not ext then
-        local href = acq and acq.href
-        if type(href) == "string" then
-            local path = href:match("^([^?#]*)") or href
-            ext = path:match("%.(%w%w?%w?%w?)$")
+    -- Sanitise the STEM, exactly where and how the stock browser does it
+    -- (getFileName returns util.replaceAllInvalidChars of the joined string,
+    -- and getLocalDownloadPath appends the extension after).
+    --
+    -- This used to be left to the caller's util.getSafeFilename, with a note
+    -- betting that it came to the same thing. It does not. getSafeFilename
+    -- chooses its replacement by FILESYSTEM -- every invalid character on vfat
+    -- or Android, SLASHES ONLY anywhere else -- while the stock browser's pass
+    -- is unconditional. So on ext4 a title carrying ':' kept it here and lost
+    -- it there, the two names never met, and Bookshelf could not see that the
+    -- stock browser had already downloaded the book (#389, reported from a
+    -- reMarkable; the bet had been on Kindle and Kobo, which mount vfat).
+    --
+    -- Before the extension, not after: the same pass strips trailing dots and
+    -- spaces, and would otherwise eat the dot that separates the extension.
+    local util = require("util")
+    title = util.replaceAllInvalidChars(title) or title
+
+    local href = acq and acq.href
+    local suffix
+    if type(href) == "string" then
+        local path = href:match("^([^?#]*)") or href
+        suffix = path:match("%.(%w%w?%w?%w?)$")
+    end
+    local ext
+    if suffix then
+        local ok_reg, DocumentRegistry = pcall(require, "document/documentregistry")
+        if ok_reg and DocumentRegistry and DocumentRegistry:hasProvider("dummy." .. suffix:lower()) then
+            ext = suffix:lower()
         end
     end
+    local mtype = acq and acq.type
+    ext = ext or ((type(mtype) == "string") and EXT_BY_TYPE[mtype] or nil) or suffix
     return title .. "." .. (ext or "bin")
 end
 
@@ -414,7 +494,7 @@ function D.download(url, dest_path, user, password, redirect_depth)
     local auth_pass = (type(password) == "string" and password ~= "") and password or nil
 
     local ok_req, http, ltn12, socket, socketutil = pcall(function()
-        return require("socket/http"),
+        return require("socket.http"),
                require("ltn12"),
                require("socket"),
                require("socketutil")

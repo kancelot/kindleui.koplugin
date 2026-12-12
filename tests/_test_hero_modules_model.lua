@@ -23,10 +23,12 @@ local t = helpers.runner()
 t.test("first load seeds the default module(s) and the seeded flag", function()
     kv = {}
     local items = Model.load()
-    -- New installs default to just the analogue clock (offline, fits any size);
-    -- users add more from the picker.
-    assert(#items == 1, "expected 1 default module, got " .. #items)
-    assert(items[1].module == "analogue_clock", "default is not the analogue clock")
+    -- New installs get the clock AND the quote of the day: both are offline
+    -- and both fit any cell, and one alone leaves the dashboard looking like
+    -- a placeholder rather than a feature. Users add more from the picker.
+    assert(#items == 2, "expected 2 default modules, got " .. #items)
+    assert(items[1].module == "analogue_clock", "the clock should lead")
+    assert(items[2].module == "quote_of_day", "the quote should follow it")
     assert(kv.hero_modules_seeded == true, "seeded flag not set")
     assert(type(kv.hero_module_items) == "table", "items not persisted")
     -- All defaults are module entries.
@@ -145,6 +147,51 @@ t.test("sanitize/save/load preserve per-instance fields on a module entry", func
     assert(e.module == "action" and e.label == "WiFi"
         and e.icon == "[icon=wifi]" and e.action and e.action.toggle_wifi == true,
         "per-instance fields not preserved through load/sanitize")
+end)
+
+t.test("a new install's clock starts without the date; an existing one keeps its choice", function()
+    kv = {}
+    Model.load()
+    assert(kv.micromodule_analogue_clock_date == false, "a new install's clock shows the date")
+    -- Upgrading: modules already seeded, date never touched (nil = shown).
+    kv = { hero_modules_seeded = true, hero_module_items = { { id = "hm_clock", type = "module", module = "analogue_clock" } } }
+    Model.load()
+    assert(kv.micromodule_analogue_clock_date == nil, "an upgrade changed the date setting")
+    -- Seeded, everything deleted: still not a new install.
+    kv = { hero_modules_seeded = true }
+    Model.load()
+    assert(kv.micromodule_analogue_clock_date == nil, "a reader who deleted every module had the date setting changed")
+end)
+
+t.test("grid: DEFAULTS carry valid positions and pass sanitize unchanged", function()
+    local Grid = dofile("lib/bookshelf_module_grid.lua")
+    local d = Model.DEFAULTS()
+    for _i, it in ipairs(d) do assert(Grid.validAt(it.at), it.id .. " has no valid at") end
+    local s, changed = Model.sanitize(d)
+    assert(#s == #d and not changed, "sanitize changed the defaults")
+end)
+
+t.test("grid: a malformed position is stripped and reported", function()
+    local s, changed = Model.sanitize({
+        { id = "a", type = "module", module = "x", at = { page = 0, col = 1, row = 1, w = 1, h = 1 } },
+        { id = "b", type = "module", module = "y", at_land = "nope", label = "kept" },
+    })
+    assert(changed == true, "changed not reported")
+    assert(s[1].at == nil and s[2].at_land == nil, "bad position kept")
+    assert(s[2].label == "kept", "per-instance config lost")
+end)
+
+t.test("grid: a valid position survives sanitize", function()
+    local s, changed = Model.sanitize({
+        { id = "a", type = "module", module = "x", at = { page = 2, col = 1, row = 3, w = 2, h = 1 } },
+    })
+    assert(not changed and s[1].at.page == 2)
+end)
+
+t.test("grid: a fresh seed marks the surface migrated", function()
+    kv = {}
+    Model.load()
+    assert(kv.module_grid_migrated_hero == true, "fresh install would run the legacy migration")
 end)
 
 t.done()

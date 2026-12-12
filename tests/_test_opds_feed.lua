@@ -264,6 +264,70 @@ eq(Feed.summaryText("A plain description with no headings."),
    "A plain description with no headings.", "summaryText passes plain text through")
 eq(Feed.summaryText(nil), nil, "summaryText tolerates nil")
 
+-- Kavita: <content> is only the MIME type, the blurb is in <summary> behind a
+-- "File Type: ... Summary:" prefix. The MIME type must not become the description.
+local KAVITA_SUMMARY = "File Type: x-cbz - 45.46 MB Summary: It's 1985, and things are fine."
+eq(Feed.summaryText("application/x-cbz"), nil, "summaryText drops a bare MIME type")
+eq(Feed.summaryText("  application/x-cbz\n"), nil, "summaryText drops a padded MIME type")
+eq(Feed.summaryText("Not a type: a/b is mentioned"), "Not a type: a/b is mentioned",
+   "summaryText keeps text that merely contains a slash")
+eq(Feed.summaryText(KAVITA_SUMMARY), "It's 1985, and things are fine.",
+   "summaryText strips Kavita's File Type prefix")
+eq(Feed.summaryText("File Type: x-cbz - 45.46 MB Summary: "), nil,
+   "summaryText: Kavita prefix with no blurb is no description")
+eq(Feed.summaryText("File Type: cbz - 45.46 MB"), nil,
+   "summaryText: Kavita's no-summary form (no Summary:) is no description")
+eq(Feed.summaryText("File Type: cbz - 45.46 MB "), nil,
+   "summaryText: Kavita's no-summary form with trailing space is no description")
+eq(Feed.summaryText("File Type: epub - 1 MB Summary: <p>First para.</p><p>Second.</p>"),
+   "<p>First para.</p><p>Second.</p>",
+   "summaryText keeps a Kavita blurb's HTML whole (not cut at the first paragraph)")
+eq(Feed.entryBlurb({ content = "A summary.", summary = "S" }), "A summary.",
+   "entryBlurb prefers a real <content>")
+eq(Feed.entryBlurb({ content = "application/x-cbz", summary = "S" }), "S",
+   "entryBlurb skips a MIME <content> for <summary>")
+eq(Feed.entryBlurb({ summary = "S" }), "S", "entryBlurb falls back to <summary>")
+eq(Feed.entryBlurb({ content = "application/x-cbz" }), nil,
+   "entryBlurb: a lone MIME <content> is no description")
+do
+    local r = Feed.mapEntries({ feed = { entry = { {
+        title = "Friend of the Devil", author = { name = "Ed Brubaker" },
+        content = "application/x-cbz", summary = KAVITA_SUMMARY, id = "20",
+        link = { { rel = "http://opds-spec.org/acquisition/open-access",
+                   type = "application/x-cbz", href = "/dl/20.cbz" } },
+    } } } }, "http://h/opds/all", "k")
+    eq(r.records[1].opds.summary, "It's 1985, and things are fine.",
+       "a Kavita entry's saved description is the blurb, not the MIME type")
+end
+
+-- Calibre-Web (issue 490): its content block opens with a metadata header --
+-- RATING / TAGS / SERIES and custom columns, one "LABEL: value<br />" line
+-- each -- before the blurb's <p>. The header is not the description. Matched
+-- by structure, not by the English labels (calibre translates them).
+local cw = '<div xmlns="http://www.w3.org/1999/xhtml">\n      RATING: \226\152\133\226\152\133<br />\n'
+        .. '    TAGS: Fiction, Science Fiction<br />\n    SERIES: Dune [1.00]<br />\n'
+        .. '        <p><p>A desert planet.</p></p>\n    </div>'
+local cws = Feed.summaryText(cw)
+eq(cws ~= nil and cws:find("TAGS:", 1, true) == nil and cws:find("RATING:", 1, true) == nil
+   and cws:find("SERIES:", 1, true) == nil, true, "summaryText drops the Calibre-Web header (#490)")
+eq(cws ~= nil and cws:find("A desert planet.", 1, true) ~= nil, true, "summaryText keeps the Calibre-Web blurb")
+eq(Feed.summaryText('<div>\n TAGS: Fiction<br />\n</div>'), nil,
+   "a Calibre-Web entry with no blurb gives no description")
+eq(Feed.summaryText("First line<br />Second line: more"), "First line<br />Second line: more",
+   "prose with line breaks is not mistaken for a header")
+eq(Feed.mapEntries({ feed = { entry = { {
+        title = "Dune", author = { name = "Frank Herbert" }, content = cw,
+        link = { { rel = "http://opds-spec.org/acquisition", href = "/d/1.epub", type = "application/epub+zip" } },
+    } } } }, "http://h/opds", "k").records[1].opds.summary:find("TAGS:", 1, true), nil,
+   "a mapped Calibre-Web record's summary carries no header")
+-- Books saved before the fix: the stored description is cleaned as it is read.
+do
+    local r = io.open("lib/bookshelf_book_repository.lua"):read("*a")
+    local body = r:match("\nlocal function _opdsDownloadDescription%(filepath%)\n(.-)\nend\n")
+    eq(body ~= nil and body:find("summaryText(", 1, true) ~= nil, true,
+       "a stored OPDS description is not cleaned when read (books downloaded before the fix)")
+end
+
 -- edition collapse: two entries, same title+author, different acquisitions
 -- (Gutenberg's shape: a with-images and a no-images edition of one work)
 local cat_edition = { feed = { entry = { {
@@ -560,6 +624,49 @@ eq(Feed.substituteQuery("http://h/opds/catalog?type=search{&query}", "foo"),
 eq(Feed.substituteQuery("http://h/opds/catalog?type=search{&query,page}", "foo"),
     "http://h/opds/catalog?type=search&query=foo",
     "substituteQuery: multi-var {&query,page} continuation keeps only the first name")
+
+-- RFC 6570 simple expansion, the bare "{query}" form (#636). calibre 9.18+
+-- serves OPDS 2.0 at /opds and its search link is
+-- search_url(url_for, '{query}') = "/opds/search/{query}?library_id=<lib>".
+-- Dropping the placeholder fetched "/opds/search/", which calibre answers with
+-- the whole library sorted by title.
+eq(Feed.substituteQuery("http://h:8080/opds/search/{query}?library_id=Calibre_Library", "dune messiah"),
+    "http://h:8080/opds/search/dune%20messiah?library_id=Calibre_Library",
+    "substituteQuery: RFC6570 level-1 {query} (calibre OPDS 2.0) carries the query, space as %20")
+-- calibre reads the path segment with unquote_plus, so a literal "+" has to
+-- go as %2B or it comes back as a space.
+eq(Feed.substituteQuery("http://h/opds/search/{query}?library_id=L", "C++"),
+    "http://h/opds/search/C%2B%2B?library_id=L",
+    "substituteQuery: {query} encodes a literal + as %2B")
+eq(Feed.substituteQuery("http://h/opds/search/{query}?library_id=L", "anathém"),
+    "http://h/opds/search/anath%C3%A9m?library_id=L",
+    "substituteQuery: {query} percent-encodes non-ASCII byte-wise")
+eq(Feed.substituteQuery("http://h/s/{query,page}", "x"),
+    "http://h/s/x", "substituteQuery: level-3 simple {query,page} keeps only the query")
+-- "{query?}" (OSD's optional form of the same name) now gets the text too,
+-- on purpose: before #636 the optional-parameter strip removed it.
+eq(Feed.substituteQuery("http://h/s/{query?}", "x"),
+    "http://h/s/x", "substituteQuery: {query?} takes the query")
+-- Only the name "query" takes the text: other simple variables still fall to
+-- the strips, never handed the search term.
+eq(Feed.substituteQuery("http://h/s?q={searchTerms}&p={startPage}", "x"),
+    "http://h/s?q=x&p=", "substituteQuery: OSD {startPage} stripped, not given the query")
+eq(Feed.substituteQuery("http://h/s/{q}", "x"),
+    "http://h/s/", "substituteQuery: simple {q} is not given the query")
+eq(Feed.substituteQuery("http://h/s/{queryString}", "x"),
+    "http://h/s/", "substituteQuery: {queryString} is not mistaken for {query}")
+do
+    local cal = Feed.mapEntries({ is_opds2 = true, metadata = { title = "calibre" },
+        links = {
+            { href = "/opds?library_id=Calibre_Library", rel = "self", type = "application/opds+json" },
+            { href = "/opds/search/{query}?library_id=Calibre_Library", rel = "search",
+              templated = true, type = "application/opds+json" },
+        } }, "http://h:8080/opds", "s1")
+    eq(cal.search and cal.search.type, "template", "calibre OPDS 2.0 search link captured as a template")
+    eq(cal.search and Feed.substituteQuery(cal.search.href, "dune"),
+        "http://h:8080/opds/search/dune?library_id=Calibre_Library",
+        "calibre OPDS 2.0 search: captured link + substitution reach /opds/search/<term>")
+end
 
 -- catch-all: a template operator/shape none of the above patterns recognise
 -- is dropped whole rather than left in the URL as literal braces.
@@ -895,6 +1002,81 @@ ok(cov_i ~= nil, "covered nav record present")
 eq(cov_i.opds.icon, nil, "big data uri is a cover, not an icon")
 eq(cov_i.opds.thumbnail_url, big_uri, "big data uri kept as the thumbnail")
 
+-- Series from the feed (GitHub issue 478): EPUB 3 style metadata, as
+-- Grimmory / BookLore serve it, reaches the record's series fields, which
+-- the top panel's series line reads. parse() hands <meta> over as a list,
+-- each with its attributes and its text in _text.
+local function acqEntry(extra)
+    local e = { title = "Oathbringer", author = { name = "Brandon Sanderson" }, id = "urn:s3",
+                link = { { rel = "http://opds-spec.org/acquisition", type = "application/epub+zip", href = "/dl/3.epub" } } }
+    for k, v in pairs(extra or {}) do e[k] = v end
+    return { feed = { entry = { e } } }
+end
+local rs = Feed.mapEntries(acqEntry{ meta = {
+    { property = "belongs-to-collection", id = "series", _text = "The Stormlight Archive" },
+    { property = "group-position", refines = "#series", _text = "3.0" },
+} }, "http://h/opds", "k").records[1]
+eq(rs.series_name, "The Stormlight Archive", "series name from belongs-to-collection")
+eq(rs.series, "The Stormlight Archive", "the series field the [if:series] test reads")
+eq(rs.series_num, "3", "group-position 3.0 reads as 3")
+local rh = Feed.mapEntries(acqEntry{ meta = {
+    { property = "belongs-to-collection", id = "c1", _text = "Novellas" },
+    { property = "group-position", refines = "#c1", _text = "2.5" },
+} }, "http://h/opds", "k").records[1]
+eq(rh.series_num, "2.5", "a half position is kept")
+local rn = Feed.mapEntries(acqEntry{}, "http://h/opds", "k").records[1]
+eq(rn.series_name, nil, "no series metadata: no series"); eq(rn.series_num, nil, "and no number")
+local rp = Feed.mapEntries(acqEntry{ meta = {
+    { property = "belongs-to-collection", id = "s", _text = "Solo" },
+} }, "http://h/opds", "k").records[1]
+eq(rp.series_name, "Solo", "a series without a position"); eq(rp.series_num, nil, "has no number")
+-- OPDS 2.0: metadata.belongsTo.series, an array or a single object
+local r2 = Feed.mapEntries({ is_opds2 = true, publications = { {
+    metadata = { title = "Rhythm of War", author = "Brandon Sanderson",
+                 belongsTo = { series = { { name = "The Stormlight Archive", position = 4 } } } },
+    links = { { rel = "http://opds-spec.org/acquisition", type = "application/epub+zip", href = "/dl/4.epub" } },
+} } }, "http://h/opds2", "k").records[1]
+eq(r2 and r2.series_name, "The Stormlight Archive", "OPDS 2.0 belongsTo.series name")
+eq(r2 and r2.series_num, "4", "OPDS 2.0 position")
+local r2o = Feed.mapEntries({ is_opds2 = true, publications = { {
+    metadata = { title = "X", belongsTo = { series = { name = "Solo", position = "1" } } },
+    links = { { rel = "http://opds-spec.org/acquisition", type = "application/epub+zip", href = "/dl/x.epub" } },
+} } }, "http://h/opds2", "k").records[1]
+eq(r2o and r2o.series_name, "Solo", "OPDS 2.0 series as one object")
+
+-- Publication year from the feed (GitHub issue 566), where %calibre{pubdate}
+-- reads it: KOReader has no field for it, so the catalog is the only source.
+local function pubYear(extra)
+    local r = Feed.mapEntries(acqEntry(extra), "http://h/", "k").records[1]
+    return r and r.calibre and r.calibre.pubdate
+end
+eq(pubYear{ published = "1974-01-01T00:00:00+00:00" }, "1974", "Calibre-Web <published> gives the year")
+eq(pubYear{ ["dcterms:issued"] = "1965" }, "1965", "dcterms:issued, a bare year")
+eq(pubYear{ ["dc:issued"] = "1965-08-01" }, "1965", "dc:issued")
+-- calibre's server: <published> is the date ADDED, dc:date the pubdate
+eq(pubYear{ published = "2024-05-02T10:00:00+00:00", ["dc:date"] = "1951-06-01T00:00:00+00:00" },
+   "1951", "dc:date wins over <published>")
+eq(pubYear{ ["dcterms:issued"] = "1965", published = "2001-01-01" }, "1965", "dcterms:issued wins over <published>")
+eq(pubYear{ published = "0101-01-01T00:00:00+00:00" }, nil, "calibre's 0101 'no date' is no year")
+eq(pubYear{ published = "unknown" }, nil, "no leading year: no year")
+eq(pubYear(), nil, "no date in the entry: no calibre table")
+local r2p = Feed.mapEntries({ is_opds2 = true, publications = { {
+    metadata = { title = "Dune", published = "1965-08-01" },
+    links = { { rel = "http://opds-spec.org/acquisition", type = "application/epub+zip", href = "/dl/d.epub" } },
+} } }, "http://h/opds2", "k").records[1]
+eq(r2p and r2p.calibre and r2p.calibre.pubdate, "1965", "OPDS 2.0 metadata.published")
+-- Two editions of one book merge: a later edition fills a missing year and
+-- never replaces one already there.
+local function edition(n, published)
+    return { title = "Dune", author = { name = "Frank Herbert" }, id = "urn:d" .. n, published = published,
+             link = { { rel = "http://opds-spec.org/acquisition", type = "application/epub+zip", href = "/d" .. n .. ".epub" } } }
+end
+local rm = Feed.mapEntries({ feed = { entry = { edition(1), edition(2, "1965-01-01") } } }, "http://h/", "k").records
+eq(#rm, 1, "two editions merge into one record")
+eq(rm[1].calibre and rm[1].calibre.pubdate, "1965", "a later edition fills the missing year")
+rm = Feed.mapEntries({ feed = { entry = { edition(1, "1965-01-01"), edition(2, "2005-01-01") } } }, "http://h/", "k").records
+eq(rm[1].calibre and rm[1].calibre.pubdate, "1965", "the first edition's year is kept")
+
 -- parse(): only when a KOReader tree provides luxl (needs luajit's ffi)
 local koreader_dir = os.getenv("KOREADER_DIR") or "/usr/lib/koreader"
 local have_ffi = pcall(require, "ffi")
@@ -912,6 +1094,39 @@ if have_ffi and f then
     ok(type(cat) == "table" and cat.feed and cat.feed.entry, "parse yields a feed table")
     local r3 = Feed.mapEntries(cat, "http://h/", "k")
     eq(#r3.records, 1, "parsed entry maps to a record")
+
+    -- Grimmory's series metadata through the real parser (issue 478)
+    local gxml = [[<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry><title>Words of Radiance</title><id>g2</id>
+    <author><name>Brandon Sanderson</name></author>
+    <meta property="belongs-to-collection" id="series">The Stormlight Archive</meta>
+    <meta property="group-position" refines="#series">2.0</meta>
+    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/g2.epub"/>
+  </entry>
+</feed>]]
+    local gr = Feed.mapEntries(Feed.parse(gxml), "http://h/", "k").records[1]
+    eq(gr and gr.series_name, "The Stormlight Archive", "parse(): series name through the parser")
+    eq(gr and gr.series_num, "2", "parse(): series position through the parser")
+    eq(gr and gr.title, "Words of Radiance", "parse(): the title is untouched")
+
+    -- Publication dates through the real parser (issue 566): Calibre-Web's
+    -- <published>, calibre's namespaced dc:date
+    local pxml = [[<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:dc="http://purl.org/dc/terms/">
+  <entry><title>Dune</title><id>p1</id>
+    <published>1965-08-01T00:00:00+00:00</published>
+    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/p1.epub"/>
+  </entry>
+  <entry><title>Foundation</title><id>p2</id>
+    <published>2024-05-02T10:00:00+00:00</published>
+    <dc:date>1951-06-01T00:00:00+00:00</dc:date>
+    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/p2.epub"/>
+  </entry>
+</feed>]]
+    local pr = Feed.mapEntries(Feed.parse(pxml), "http://h/", "k").records
+    eq(pr[1] and pr[1].calibre and pr[1].calibre.pubdate, "1965", "parse(): <published> through the parser")
+    eq(pr[2] and pr[2].calibre and pr[2].calibre.pubdate, "1951", "parse(): dc:date through the parser")
 
     -- parseOsd(): a Gutenberg-shaped OpenSearch description with several Url
     -- types (html, atom, a bare OSD self-reference) - the atom one is picked
@@ -1015,6 +1230,189 @@ do
     local silent = { feed = { entry = {} } }
     eq(Feed.mapEntries(silent, "http://h/f", "k").items_per_page, nil,
        "a feed that declares nothing says nothing")
+end
+
+-- ── A rate-limited catalog says so, rather than "couldn't reach" ──────────
+-- Calibre-Web Automated ships a request cap and advertises it in the headers
+-- the reporter of issue 434 sent back:
+--
+--     X-RateLimit-Limit: 3
+--     X-RateLimit-Remaining: 3
+--     Retry-After: 0
+--
+-- Three requests. We fetch the root, then a lookahead worth up to
+-- OPDS_LOOKAHEAD_MAX_REQUESTS = 6 more, plus covers -- so the budget goes,
+-- and from then on EVERY request 429s including the root, which is why the
+-- shelf reads as permanently empty and why deleting and re-adding it does not
+-- help: each attempt spends more of the window it is waiting on. Measured
+-- against a mock with the same cap: three 200s, then 429 for everything.
+--
+-- 429 fell through errorForCode's default and came out as the raw status
+-- line, which the widget renders as "Couldn't reach X" -- pointing the reader
+-- at their network when the server is answering perfectly well.
+do
+    eq(Feed.errorForCode(429, "429 TOO MANY REQUESTS"), "ratelimited",
+       "a 429 is its own error, not a generic unreachable")
+    -- the neighbours must not have moved
+    eq(Feed.errorForCode(401, "x"), "auth", "401 unchanged")
+    eq(Feed.errorForCode(403, "x"), "auth", "403 unchanged")
+    eq(Feed.errorForCode(406, "x"), "format", "406 unchanged")
+    eq(Feed.errorForCode(500, "500 Internal Server Error"), "500 Internal Server Error",
+       "anything else still reports what the server said")
+
+    -- and the widget has to speak it, at both sites that translate an err
+    local wsrc = io.open("lib/bookshelf_widget_opds.lua"):read("a")
+    -- Count the MESSAGE, not the comparison: the pool worker tests the same
+    -- err string for a different purpose (deciding to back off), so counting
+    -- `err == "ratelimited"` catches that too and means nothing.
+    local n = select(2, wsrc:gsub("is limiting requests", ""))
+    eq(n, 2, "both feed-error notifications must say it, found " .. n)
+    -- Wording matters here: "too many requests" blames the reader for a cap
+    -- their server set. The message names what is happening and what to do.
+    ok(wsrc:find("is limiting requests", 1, true) ~= nil,
+       "the message should name rate limiting rather than reachability")
+    ok(wsrc:find("Wait a minute and try again", 1, true) ~= nil,
+       "and say what to do about it, since waiting is the whole remedy")
+end
+
+-- ── Pacing a catalog that cannot take our traffic ─────────────────────────
+-- KOReader's own OPDS browser makes ONE request per user action and cannot
+-- trip a rate limit. We render a cover grid, so one page is twenty image
+-- requests fired eight at a time, and a server capped at three refuses most
+-- of them (issue 434).
+--
+-- The first attempt ABANDONED the run on a refusal and scheduled a retry.
+-- Measured on device, that stalled the covers on the page already on screen
+-- ("covers seem to stop loading until I go back and forth in pagination to
+-- jog them in") and the machinery to un-stall it was more code than the
+-- problem. Slowing down keeps the queue draining, so this is one number per
+-- origin: how long to leave between requests.
+do
+    local NOW = 1000000
+    Feed._now = function() return NOW end        -- test seam, same idiom as _render
+    Feed.clearPacing()
+
+    eq(Feed.paceFor("http://h:8083/opds"), 0, "a healthy catalog is not paced at all")
+
+    -- A CLUMP of refusals is one signal, not many. A full-width pool has
+    -- eight or ten requests in flight when the first is refused; the rest are
+    -- already gone and will be refused too, within the same second. Counting
+    -- each of them took the level to its ceiling instantly and turned a
+    -- catalog that needed a half-second gap into one answering every eight
+    -- (measured on the rig before this was debounced).
+    Feed.notePaced("http://h:8083/opds")
+    local first = Feed.paceFor("http://h:8083/opds")
+    ok(first > 0 and first <= 1,
+       "the first refusal buys a small gap, not a stall (got " .. first .. ")")
+    for _ = 1, 9 do Feed.notePaced("http://h:8083/opds") end
+    eq(Feed.paceFor("http://h:8083/opds"), first,
+       "nine more refusals in the same instant are the SAME burst")
+
+    -- Refusals genuinely spread out in time do escalate, because they are
+    -- evidence the gap we chose is still too small.
+    local prev = first
+    for i = 1, 3 do
+        NOW = NOW + 30
+        Feed.notePaced("http://h:8083/opds")
+        local now_gap = Feed.paceFor("http://h:8083/opds")
+        ok(now_gap > prev, "a later, separate refusal widens the gap (round " .. i .. ")")
+        prev = now_gap
+    end
+    for _ = 1, 20 do NOW = NOW + 30; Feed.notePaced("http://h:8083/opds") end
+    ok(Feed.paceFor("http://h:8083/opds") <= 8, "and it is capped")
+
+    -- Per ORIGIN: the root, its subcatalogs and its covers share one budget.
+    eq(Feed.paceFor("http://h:8083/opds/books"), Feed.paceFor("http://h:8083/opds"),
+       "a sibling path on the same server is paced too")
+    eq(Feed.paceFor("http://other:8083/opds"), 0, "a different server is unaffected")
+
+    -- Recovery is GRADUAL. A single cover getting through does not mean the
+    -- cap has gone; clearing outright would re-widen into the same server and
+    -- start the burst over.
+    Feed.clearPacing()
+    Feed.notePaced("http://h:8083/opds")
+    NOW = NOW + 30
+    Feed.notePaced("http://h:8083/opds")
+    local two = Feed.paceFor("http://h:8083/opds")
+    Feed.noteReachable("http://h:8083/opds")
+    local one = Feed.paceFor("http://h:8083/opds")
+    ok(one > 0 and one < two, "one success eases off a step, it does not clear")
+    Feed.noteReachable("http://h:8083/opds")
+    eq(Feed.paceFor("http://h:8083/opds"), 0, "enough successes and it is gone")
+
+    -- A quiet origin is forgotten, so a catalog that was briefly busy is not
+    -- slow for the rest of the session.
+    Feed.clearPacing()
+    Feed.notePaced("http://h:8083/opds")
+    ok(Feed.paceFor("http://h:8083/opds") > 0, "paced now")
+    NOW = NOW + 301
+    eq(Feed.paceFor("http://h:8083/opds"), 0, "and lapses once it has been quiet")
+
+    Feed._now = nil
+    Feed.clearPacing()
+end
+
+-- ── Basic auth has to survive a redirect (issue 434) ───────────────────────
+-- luasocket builds the Authorization header itself from reqt.user/password,
+-- in a table it creates inside adjustheaders. On a 3xx it calls
+-- tredirect(reqt, ...) with the ORIGINAL request and forwards only
+-- reqt.headers -- not user, not password -- so the follow-up request goes out
+-- unauthenticated and the server answers 401.
+--
+-- Measured against a mock that does Flask's /opds -> /opds/ redirect:
+--   curl -L : /opds auth=YES, /opds/ auth=YES  -> 200
+--   ours    : /opds auth=YES, /opds/ auth=NONE -> 401 -> err "auth"
+--
+-- Caller headers win (adjustheaders lowercases and overlays reqt.headers over
+-- its own defaults) AND are the one thing tredirect carries, so putting the
+-- header in ourselves fixes both requests at once.
+do
+    ok(type(Feed.basicAuthHeader) == "function", "basicAuthHeader is exposed")
+    -- These four hold with or without luasocket present: they are the
+    -- "don't send a header at all" cases, and they must not depend on it.
+    eq(Feed.basicAuthHeader(nil, "pass"), nil, "no user, no header")
+    eq(Feed.basicAuthHeader("user", nil), nil, "no password, no header")
+    eq(Feed.basicAuthHeader("", ""), nil, "empty credentials are not credentials")
+    eq(Feed.basicAuthHeader("user", ""), nil, "an empty password is not a credential")
+    -- The encoding itself needs luasocket's mime/socket.url, which a plain
+    -- lua run does not have. Same convention as the parse() fixture below.
+    if pcall(require, "mime") and pcall(require, "socket.url") then
+        eq(Feed.basicAuthHeader("user", "pass"), "Basic dXNlcjpwYXNz",
+           "user:pass encodes to the value curl sends")
+        -- luasocket unescapes the password before encoding it
+        -- (url.unescape(reqt.password) in adjustheaders). Mirrored
+        -- deliberately: this change is about redirects, and altering how a
+        -- password is encoded would silently break every catalog that
+        -- authenticates today.
+        eq(Feed.basicAuthHeader("user", "p%40ss"), Feed.basicAuthHeader("user", "p@ss"),
+           "the password is unescaped exactly as luasocket would have done")
+    else
+        print("note: basicAuthHeader encoding skipped (no luasocket mime)")
+    end
+
+    -- and fetch must actually send it as a header, not rely on user/password
+    local src = io.open("lib/bookshelf_opds_feed.lua"):read("a")
+    local body = src:match("\nfunction M%.fetch%(url, username, password, opts, redirect_depth%)\n(.-)\nend\n")
+    ok(body ~= nil, "fetch could be located")
+    if body then
+        local code = body:gsub("%-%-[^\n]*", "")
+        ok(code:find("Authorization", 1, true) ~= nil,
+           "fetch sets the Authorization header itself")
+        -- It must land in the headers table BEFORE that table is handed to
+        -- http.request, and that table must be the one the request uses.
+        -- NB: anchor on http.request, not on "sink =" -- `local sink = {}`
+        -- appears near the top of fetch and would match first.
+        local at_hdr = code:find("%[\"Authorization\"%]")
+        local at_req = code:find("http.request", 1, true)
+        ok(at_hdr and at_req and at_hdr < at_req,
+           "and sets it before the request is built")
+        ok(code:find("headers = headers", 1, true) ~= nil,
+           "and that same table is the one the request sends")
+        -- luasocket's own redirect following would carry that header to
+        -- any host; tests/_test_opds_auth_redirects.lua drives the hops.
+        ok(code:find("redirect = false", 1, true) ~= nil,
+           "and luasocket does not follow redirects with it")
+    end
 end
 
 print(string.format("%d pass, %d fail", pass, fail))

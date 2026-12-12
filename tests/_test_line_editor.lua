@@ -29,13 +29,48 @@ package.loaded["device"] = { screen = {
 } }
 
 local shown = {}
-package.loaded["ui/uimanager"] = {
-    show     = function(_self, w) shown[#shown + 1] = w end,
-    close    = function(_self, w) w._closed = true end,
+-- _window_stack is maintained for real: the stray-tap guard (issue #364) asks
+-- UIManager who is on top, so a stub that only recorded shows could not tell
+-- "the dialog is the top widget" from "a picker is stacked over it" -- which
+-- is the entire distinction under test.
+local UI
+UI = {
+    _window_stack = {},
+    show     = function(_self, w)
+        shown[#shown + 1] = w
+        UI._window_stack[#UI._window_stack + 1] = { widget = w }
+    end,
+    close    = function(_self, w)
+        w._closed = true
+        for i = #UI._window_stack, 1, -1 do
+            if UI._window_stack[i].widget == w then
+                table.remove(UI._window_stack, i)
+            end
+        end
+    end,
     setDirty = function() end,
 }
+package.loaded["ui/uimanager"] = UI
 package.loaded["ui/widget/buttondialog"] = {
     new = function(_self, t) return t end,
+}
+-- The size page (lib/bookshelf_page_dialog): records what it was handed, and
+-- closes the way the real one does (UIManager:close, then on_close only for
+-- the X and Back).
+local PAGE
+package.loaded["lib/bookshelf_page_dialog"] = {
+    show = function(o)
+        o.refreshes = 0
+        function o:refresh() self.refreshes = self.refreshes + 1 end
+        function o:slider() return self.page().blocks[1] end
+        function o:footerButton(label)
+            for _i, b in ipairs(self.footer) do if b.text == label then return b end end
+        end
+        function o:x() UI:close(self); self.on_close() end
+        PAGE = o
+        UI:show(o)
+        return o
+    end,
 }
 
 -- InputDialog: the editor reads getInputText(), writes setInputText(), and
@@ -46,10 +81,23 @@ package.loaded["ui/widget/inputdialog"] = {
     new = function(_self, t)
         t.reinits, t.closed_keyboard = 0, 0
         t._text = t.input or ""
+        t.taps_reaching_dialog = 0
         function t:getInputText() return self._text end
         function t:setInputText(s) self._text = s end
         function t:reinit() self.reinits = self.reinits + 1 end
         function t:onCloseKeyboard() self.closed_keyboard = self.closed_keyboard + 1 end
+        -- Stands in for KOReader's InputDialog:onTap with the keyboard already
+        -- hidden: a tap outside the frame becomes onCloseDialog, which fires
+        -- the button carrying id="close" (inputdialog.lua:737-744). The
+        -- editor's Cancel carries that id, so reaching here IS the bug.
+        function t:onTap()
+            self.taps_reaching_dialog = self.taps_reaching_dialog + 1
+            for _r, row in ipairs(self.buttons or {}) do
+                for _c, b in ipairs(row) do
+                    if b.id == "close" then b.callback(); return true end
+                end
+            end
+        end
         LAST = t
         return t
     end,
@@ -232,6 +280,30 @@ t.test("case toggles, and alignment cycles through three", function()
     eq(getSaved2().alignment, "left", "alignment did not wrap")
 end)
 
+t.test("justify joins the alignment cycle only when the caller asks for it",
+function()
+    -- The hero description's TextBoxWidget can be justified; a list row or a
+    -- cover label cannot. The extra state is opt-in so those surfaces never
+    -- offer a control whose value their renderer ignores.
+    local dialog, getSaved = open{
+        line = { template = "x" }, justify = true,
+    }
+    local align = dialog.buttons[1][#dialog.buttons[1]]
+    align.callback()  -- left -> center
+    align.callback()  -- center -> right
+    align.callback()  -- right -> justify
+    press(dialog, "Save")
+    eq(getSaved().alignment, "justify")
+
+    -- ...and wraps back to left, not to the first of the three-state cycle.
+    local dialog2, getSaved2 = open{
+        line = { template = "x", alignment = "justify" }, justify = true,
+    }
+    dialog2.buttons[1][#dialog2.buttons[1]].callback()
+    press(dialog2, "Save")
+    eq(getSaved2().alignment, "left", "justify did not wrap to left")
+end)
+
 t.test("alignment goes dead on a line that has given its width away",
 function()
     -- Alignment was reported as broken. It is not -- it was being set on lines
@@ -267,6 +339,44 @@ t.test("the case toggle can be suppressed, and only it", function()
     assert(button(dialog, "Regular"),
         "suppressing the case toggle removed the style button too")
     assert(button(dialog, "Save"))
+end)
+
+t.test("size, font and alignment can each be hidden, leaving the rest", function()
+    -- The cover label draws one line in the strip's own face and size,
+    -- centred: offering Size / Font / alignment there would be controls that
+    -- do nothing. Each flag removes its own button and no other.
+    local function alignOf(d)
+        for _r, row in ipairs(d.buttons or {}) do
+            for _c, b in ipairs(row) do
+                if b.font_face == "symbols" then return b end
+            end
+        end
+    end
+    local full = open{ line = { template = "x", font_size = 14 } }
+    assert(button(full, "Size: 14"), "the Size button is missing by default")
+    assert(button(full, "Font\xE2\x80\xA6"), "the Font button is missing by default")
+    assert(alignOf(full), "the alignment button is missing by default")
+
+    local bare = open{ line = { template = "x", font_size = 14 },
+                       size = false, font = false, alignment = false, italic = false }
+    assert(button(bare, "Size: 14") == nil, "size=false left the Size button")
+    assert(button(bare, "Font\xE2\x80\xA6") == nil, "font=false left the Font button")
+    assert(alignOf(bare) == nil, "alignment=false left the alignment button")
+    assert(button(bare, "Bold"), "hiding the others removed the Bold toggle")
+    assert(button(bare, "Aa"), "hiding the others removed the case toggle")
+    assert(button(bare, "Save") and button(bare, "Tokens\xE2\x80\xA6"),
+        "hiding style controls touched the action row")
+end)
+
+t.test("the token picker is handed the caller's filter", function()
+    local got_dialog, got_filter
+    local settings = { _pickToken = function(_self, d, f) got_dialog, got_filter = d, f end }
+    local function keep(_e) return true end
+    local dialog = open{ line = { template = "x" }, settings_module = settings,
+                         token_filter = keep }
+    press(dialog, "Tokens\xE2\x80\xA6")
+    assert(got_dialog == dialog, "the picker was not given the dialog to insert into")
+    assert(got_filter == keep, "the caller's token filter did not reach the picker")
 end)
 
 -- ── The bar row ────────────────────────────────────────────────────────────
@@ -305,11 +415,13 @@ t.test("bar style cycles through what the caller offers", function()
         line = { template = "%bar", bar_style = "bordered" }, bar = true,
         bar_styles = function() return { "bordered", "solid", "wavy" } end,
     }
-    local style = button(dialog, "Bar: bordered")
+    -- The button names the style by its label (bookends' names), not its id.
+    local style = button(dialog, "Bar: Bordered")
     assert(style, "the style button did not report the current style")
     style.callback()
-    eq(button(dialog, "Bar: solid") ~= nil, true)
+    eq(button(dialog, "Bar: Solid") ~= nil, true)
     style.callback()
+    eq(button(dialog, "Bar: Wave") ~= nil, true, "wavy must show as Wave")
     press(dialog, "Save")
     eq(getSaved().bar_style, "wavy")
 end)
@@ -367,6 +479,148 @@ function()
     eq(small.text_height, 80, "the cap must bound the field on a short panel")
     assert(small.text_height >= 60,
         "never below the two lines the editor shipped with")
+end)
+
+-- ── Stray taps while a picker is stacked on top (issue #364) ───────────────
+
+t.test("a tap the dialog owns still reaches it", function()
+    -- The guard must not disarm the dialog's own tap handling, or tapping
+    -- outside an editor with no picker open would stop closing it.
+    local dialog, _getSaved, getCancelled = open{ line = { template = "x" } }
+    dialog:onTap(nil, {})
+    eq(dialog.taps_reaching_dialog, 1)
+    eq(getCancelled(), 1, "an owned tap should still cancel the editor")
+end)
+
+t.test("a tap declined by a picker above does not cancel the editor", function()
+    -- The reported sequence: Tokens… / Icons… opens a modal, an imprecise tap
+    -- lands inside that modal but on no row, LibraryModal returns false, and
+    -- KOReader's always-active walk hands it to the editor underneath -- which
+    -- reads it as "tap outside my frame" and fires Cancel. The editor then
+    -- vanishes behind the picker, restoreMenu puts the top menu back, and every
+    -- later pick previews but can never be saved.
+    local dialog, getSaved, getCancelled = open{ line = { template = "x" } }
+    local picker = { name = "picker" }
+    UI:show(picker)
+
+    dialog:onTap(nil, {})
+    eq(dialog.taps_reaching_dialog, 0, "the tap belonged to the picker")
+    eq(getCancelled(), 0, "a stray tap cancelled the editor")
+    assert(not dialog._closed, "a stray tap closed the editor")
+
+    -- Picking a token after the stray tap must still be savable.
+    UI:close(picker)
+    dialog:setInputText("x%file_size")
+    press(dialog, "Save")
+    eq(getSaved().template, "x%file_size")
+end)
+
+t.test("the dialog's own keyboard on top does not disarm the guard", function()
+    -- InputDialog is flagged is_always_active precisely so a tap that misses a
+    -- key on its OWN keyboard -- a separate window above it -- still reaches
+    -- it. The guard has to let that through or the board stops hiding.
+    local dialog = open{ line = { template = "x" } }
+    local keyboard = { name = "keyboard" }
+    dialog._input_widget = { keyboard = keyboard }
+    UI:show(keyboard)
+    dialog:onTap(nil, {})
+    eq(dialog.taps_reaching_dialog, 1, "the dialog's own keyboard blocked its taps")
+end)
+
+t.test("a toast above the dialog is looked past", function()
+    -- Toasts sit on top by contract and never own an event, so a Notification
+    -- must not make every tap look like it belongs to somebody else.
+    local dialog, _getSaved, getCancelled = open{ line = { template = "x" } }
+    UI:show({ name = "toast", toast = true })
+    dialog:onTap(nil, {})
+    eq(dialog.taps_reaching_dialog, 1, "a toast swallowed the dialog's taps")
+    eq(getCancelled(), 1)
+end)
+
+-- ── The size page ───────────────────────────────────────────────────────────
+-- Size opened a stock ButtonDialog of +/- buttons, the old style every other
+-- size setting has left (maintainer). It is now the slim slider page low on
+-- the screen (Settings:_nudgePage's): each change previews, Done and a tap
+-- outside keep it, Cancel, the X and Back put back the size it opened with.
+
+local function openSized(size, default)
+    shown, LAST, PAGE = {}, nil, nil
+    local sizes = {}
+    Editor.edit{
+        line = { template = "x", font_size = size },
+        defaults = { template = "x", font_size = default or 14 },
+        on_preview = function(draft) sizes[#sizes + 1] = draft.font_size end,
+        on_save = function() end,
+    }
+    local dialog = LAST
+    press(dialog, "Size: " .. tostring(size))
+    return dialog, sizes
+end
+
+t.test("Size opens the slider page, low on the screen, not a ButtonDialog", function()
+    local dialog = openSized(18)
+    assert(PAGE, "no size page was shown")
+    eq(PAGE.at_bottom, true, "the page is not low on the screen")
+    eq(PAGE.title(), "Font size: 18 px")
+    local sl = PAGE:slider()
+    eq(sl.type, "slider")
+    eq(sl.value, 18); eq(sl.min, 8); eq(sl.max, 48); eq(sl.step, 1); eq(sl.big, 5)
+    eq(sl.default, 14, "the slider's Default tick is not the line's default")
+    eq(dialog.closed_keyboard >= 1, true, "the keyboard stayed over the page")
+end)
+
+t.test("each change previews, and Done keeps it", function()
+    local dialog, sizes = openSized(18)
+    PAGE:slider().on_change(23)
+    eq(sizes[#sizes], 23, "the change was not previewed")
+    eq(PAGE.title(), "Font size: 23 px")
+    eq(PAGE.refreshes, 1, "the page did not show the new value")
+    PAGE:slider().on_change(99)
+    eq(sizes[#sizes], 48, "the size ran past the maximum")
+    local reinits = dialog.reinits
+    PAGE:footerButton("Done").callback()
+    eq(PAGE._closed, true, "Done left the page up")
+    eq(dialog.reinits, reinits + 1, "the editor's Size button was not brought up to date")
+    press(dialog, "Size: 48")      -- the draft kept the size
+end)
+
+t.test("Cancel, the X and Back put back the size it opened with", function()
+    local _d, sizes = openSized(18)
+    PAGE:slider().on_change(30)
+    PAGE:footerButton("Cancel").callback()
+    eq(sizes[#sizes], 18, "Cancel kept the new size")
+    eq(PAGE._closed, true)
+
+    local dialog2, sizes2 = openSized(18)
+    PAGE:slider().on_change(30)
+    local reinits = dialog2.reinits
+    PAGE:x()
+    eq(sizes2[#sizes2], 18, "the X kept the new size")
+    eq(dialog2.reinits, reinits + 1, "the X skipped the editor's update")
+end)
+
+t.test("a tap outside keeps the size, and Default goes back to the line's default", function()
+    local _d, sizes = openSized(18)
+    PAGE:slider().on_change(20)
+    PAGE.on_tap_outside()
+    eq(PAGE._closed, true, "a tap outside left the page up")
+    eq(sizes[#sizes], 20, "a tap outside put the size back")
+
+    local _d2, sizes2 = openSized(18, 14)
+    eq(PAGE:footerButton("Default").enabled_func(), true)
+    PAGE:footerButton("Default").callback()
+    eq(sizes2[#sizes2], 14, "Default did not go back to the line's default")
+    eq(PAGE:footerButton("Default").enabled_func(), false, "Default stays live at the default")
+end)
+
+t.test("the page ends once: a closing tap after Done does nothing more", function()
+    local dialog, sizes = openSized(18)
+    PAGE:slider().on_change(25)
+    PAGE:footerButton("Done").callback()
+    local n, reinits = #sizes, dialog.reinits
+    PAGE.on_close()
+    eq(#sizes, n, "a late close put the size back after Done")
+    eq(dialog.reinits, reinits, "a late close ran the ending again")
 end)
 
 t.done()

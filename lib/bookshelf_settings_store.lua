@@ -24,7 +24,11 @@ local LuaSettings = require("luasettings")
 local logger      = require("logger")
 local lfs         = require("libs/libkoreader-lfs")
 
-local SETTINGS_PATH = DataStorage:getSettingsDir() .. "/bookshelf.lua"
+-- settings/bookshelf/settings.lua (lib/bookshelf_paths). Until 5.3 it was
+-- settings/bookshelf.lua; lib/bookshelf_storage_move brings it over, before
+-- this module loads (main.lua runs the move first).
+local Paths = require("lib/bookshelf_paths")
+local SETTINGS_PATH = Paths.settingsFile("settings.lua")
 
 local _file_present_at_load = lfs.attributes(SETTINGS_PATH, "mode") ~= nil
 
@@ -69,34 +73,143 @@ local _settings = nil
 
 -- Large values are routed to their OWN files (not bookshelf.lua), so saving an
 -- ordinary preference doesn't rewrite them:
---   * "micromodule_*" keys      -> bookshelf_micromodules.lua
---   * "hardcover_links" (cache) -> bookshelf_hardcover_links.lua
---   * "opds_cache" (cache)      -> bookshelf_opds.lua
+--   * "micromodule_*" keys      -> settings/bookshelf/micromodule_data.lua
+--   * "hardcover_links" (cache) -> settings/bookshelf/hardcover_links.lua
+--   * "opds_cache" (cache)      -> cache/bookshelf/opds.lua
+--   * "ornament_decks"          -> settings/bookshelf/ornament_decks.lua (every
+--     shelf's order of every piece: 208 KB of a 272 KB file on a PW5, so each
+--     preference saved rewrote it, a third of a second a time). Only on its
+--     way: lib/bookshelf_ornament_decks_db takes them into SQLite from here
 -- subStoreFor(key) returns the destination store or nil (= the main file).
 -- Sub-stores are lazy-required so they aren't pulled in until a routed key is
 -- touched (and so the standalone test runner can stub them).
-local _mm, _hc, _opds
+local _mm, _hc, _opds, _od
 local function mm()
     _mm = _mm or require("lib/bookshelf_micromodule_store")
     return _mm
 end
 local function hc()
-    _hc = _hc or require("lib/bookshelf_file_store").new("bookshelf_hardcover_links.lua")
+    _hc = _hc or require("lib/bookshelf_file_store").new(Paths.settingsFile("hardcover_links.lua"))
     return _hc
 end
 local function opds()
-    _opds = _opds or require("lib/bookshelf_file_store").new("bookshelf_opds.lua")
+    _opds = _opds or require("lib/bookshelf_file_store").new(Paths.cacheFile("opds.lua"))
     return _opds
 end
+local function od()
+    _od = _od or require("lib/bookshelf_file_store").new(Paths.settingsFile("ornament_decks.lua"))
+    return _od
+end
+-- The shelf's place: which shelf, which page, the drill and the ornament
+-- deal of that page (orn_resume), and whether it is full screen
+-- (home_expanded, a swipe up or down). Saved after every bout of paging, and
+-- in the main file each save rewrote all of it (48 KB on a PW5, twice with its
+-- backup) for a few numbers. Its own small file; read from the main file
+-- until first saved there (an upgrade keeps its place).
+local POSITION_KEYS = {
+    active_chip = true, active_cursor = true, active_page = true,
+    drill_path = true, orn_resume = true, home_expanded = true,
+}
+local _pos
+-- What position.lua holds on disk: its keys as last read or written. A flush
+-- with nothing different from it is skipped: paging there and back between
+-- two saves, or a full flush after no paging, rewrote the file unchanged.
+local _pos_written
+local function _copy(v)
+    if type(v) ~= "table" then return v end
+    local t = {}
+    for k, x in pairs(v) do t[k] = _copy(x) end
+    return t
+end
+local function _same(a, b)
+    if a == b then return true end
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for k, x in pairs(a) do if not _same(x, b[k]) then return false end end
+    for k in pairs(b) do if a[k] == nil then return false end end
+    return true
+end
+local function _posNow()
+    local t = {}
+    for k in pairs(POSITION_KEYS) do t[k] = _copy(_pos.read(k)) end
+    return t
+end
+local function pos()
+    if not _pos then
+        _pos = require("lib/bookshelf_file_store").new(Paths.settingsFile("position.lua"))
+        _pos_written = _posNow()
+    end
+    return _pos
+end
+-- _written(path) -> true when the file at path is a whole settings file.
+-- LuaSettings:flush reports nothing (a full disk is logged, not raised), and
+-- the file it writes always ends in the table's closing "}\n", which no
+-- nested table is followed by: its last two bytes say the write finished.
+local function _written(path)
+    local f = path and io.open(path, "rb")
+    if not f then return false end
+    local ok = f:seek("end", -2) and f:read(2) == "}\n"
+    f:close()
+    return ok and true or false
+end
+-- _flushPos(): the place's file, written only when it holds something new.
+-- Recorded as written only when the write finished, so a failed one is
+-- tried again at the next flush rather than skipped as unchanged.
+local function _flushPos()
+    if not _pos then return end
+    local now = _posNow()
+    if _same(now, _pos_written) then return end
+    _pos.flush()
+    if _written(_pos.path()) then _pos_written = now end
+end
+-- A deferred write to the main file waiting for a flush (flushPending).
+local _main_pending = false
+-- The first write of a place key to its own file takes the main file's copy
+-- out (in memory; it goes with the next main write), or clearing the key
+-- would read the old place back from there.
+local function _dropOldPlace(s, key)
+    if POSITION_KEYS[key] and s:readSetting(key) ~= nil then
+        s:delSetting(key)
+        _main_pending = true
+    end
+end
+
+-- Where each key lives depends on its name alone, so it is worked out once
+-- per key: every read asks (some 1,200-1,500 a page turn on the rig with a
+-- PW5's settings), and the name test made a new string each time.
+local SUB_STORES = { pos = pos, od = od, mm = mm, hc = hc, opds = opds }
+local _route = {}       -- key -> a SUB_STORES name, or false (the main file)
 local function subStoreFor(key)
     if type(key) ~= "string" then return nil end
-    if key:sub(1, 12) == "micromodule_" then return mm() end
-    if key == "hardcover_links" then return hc() end
-    if key == "opds_cache" then return opds() end
-    return nil
+    local r = _route[key]
+    if r == nil then
+        if POSITION_KEYS[key] then r = "pos"
+        elseif key == "ornament_decks" then r = "od"
+        elseif key:sub(1, 12) == "micromodule_" then r = "mm"
+        elseif key == "hardcover_links" then r = "hc"
+        elseif key == "opds_cache" then r = "opds"
+        else r = false end
+        _route[key] = r
+    end
+    if not r then return nil end
+    return SUB_STORES[r]()
 end
 
 function Store.wasPresent() return _file_present_at_load end
+
+-- view() -> a readSetting-shaped view of this store, for code written against
+-- a LuaSettings object: lib/status_line, which is shared word for word with
+-- Bookends and still names the three status-line keys by their old
+-- settings.reader.lua names, read here under their new ones.
+local VIEW_NAMES = {
+    bookshelf_hero_regions     = "hero_regions",
+    bookshelf_status_in_reader = "status_in_reader",
+    bookshelf_reader_status_h  = "reader_status_h",
+}
+local _view
+function Store.view()
+    _view = _view or { readSetting = function(_self, k) return Store.read(VIEW_NAMES[k] or k) end }
+    return _view
+end
 
 local function _migrate(s)
     if s:readSetting("migrated") then return end
@@ -139,7 +252,10 @@ end
 -- the keys removed. A crash in between leaves the value in BOTH files (the main
 -- deletes are in-memory until its flush), so the next run simply re-migrates --
 -- never a loss.
-local RELOCATED_FLAG = "aux_data_relocated_v2"
+local RELOCATED_FLAG = "aux_data_relocated_v3"
+-- Keys lib/bookshelf_module_cache took over (disposable: a refit, a recount),
+-- left behind in this file by the versions before it. Dropped by the pass.
+local LEFT_BEHIND = { "module_fit_memo", "shelf_size_tally", "reading_goal_last" }
 local function _relocateAux(s)
     if s:readSetting(RELOCATED_FLAG) then return end
     local data = s.data or {}
@@ -160,8 +276,40 @@ local function _relocateAux(s)
         logger.dbg(string.format("[bookshelf] relocated %d key(s) to %s", n, sub.path()))
     end
     for _i, k in ipairs(keys) do s:delSetting(k) end
+    for _i, k in ipairs(LEFT_BEHIND) do s:delSetting(k) end
+    s:delSetting("aux_data_relocated_v2")
     s:saveSetting(RELOCATED_FLAG, true)
     s:flush()
+end
+
+-- One-shot (5.3): the three status-line settings lived in KOReader's
+-- settings.reader.lua, so a backup of settings/bookshelf/ missed them. Moved
+-- into this file; a value already here wins. Bookends reads them too, and
+-- follows them here in its own update.
+local READER_KEYS = {
+    bookshelf_hero_regions     = "hero_regions",
+    bookshelf_status_in_reader = "status_in_reader",
+    bookshelf_reader_status_h  = "reader_status_h",
+}
+local function _moveReaderKeys(s)
+    if type(G_reader_settings) ~= "table" then return end
+    local moved = s:readSetting("reader_keys_moved")
+    local cleared = false
+    for old, new in pairs(READER_KEYS) do
+        local v = G_reader_settings:readSetting(old)
+        if v ~= nil then
+            -- Copied once. Cleared whenever still there: a KOReader killed
+            -- before it saved its file brings the old entries back from disk.
+            if not moved and s:readSetting(new) == nil then s:saveSetting(new, v) end
+            G_reader_settings:delSetting(old)
+            cleared = true
+        end
+    end
+    if cleared and G_reader_settings.flush then pcall(function() G_reader_settings:flush() end) end
+    if not moved then
+        s:saveSetting("reader_keys_moved", true)
+        s:flush()
+    end
 end
 
 local function _open()
@@ -169,6 +317,7 @@ local function _open()
     _settings = LuaSettings:open(SETTINGS_PATH)
     _migrate(_settings)
     _relocateAux(_settings)
+    _moveReaderKeys(_settings)
     return _settings
 end
 
@@ -182,9 +331,21 @@ local _generation = 0
 
 function Store.generation() return _generation end
 
+-- bump(): a new generation with nothing written. For a change that lives in
+-- memory only (the shelf on screen wears another theme), so every cache keyed
+-- on the generation is rebuilt without a settings write.
+function Store.bump() _generation = _generation + 1 end
+
 function Store.read(key, default)
     local sub = subStoreFor(key)
-    if sub then _open(); return sub.read(key, default) end
+    if sub then
+        local s = _open()
+        local v = sub.read(key)
+        -- The place as an earlier version kept it, until first saved here.
+        if v == nil and POSITION_KEYS[key] then v = s:readSetting(key) end
+        if v == nil then return default end
+        return v
+    end
     local v = _open():readSetting(key)
     if v == nil then return default end
     return v
@@ -193,8 +354,13 @@ end
 function Store.save(key, value)
     local s = _open()
     local sub = subStoreFor(key)
+    if sub then _dropOldPlace(s, key) end
+    if sub ~= nil and sub == _pos then
+        sub.saveDeferred(key, value); _flushPos(); _generation = _generation + 1; return
+    end
     if sub then sub.save(key, value); _generation = _generation + 1; return end
     s:saveSetting(key, value)
+    _main_pending = false   -- flushed just below, with anything deferred
     -- LuaSettings:saveSetting only updates the in-memory table; the
     -- file isn't touched until flush() runs. Relying on KOReader's
     -- shutdown hook is fragile: KOReader can be SIGTERM-killed
@@ -256,10 +422,18 @@ function Store.expandedTapAction()
     return Store.isTrue("tap_to_open_double") and "open_double" or "open"
 end
 
+-- Modules among a shelf's books (Shelf editor > Add a module to this shelf,
+-- an ornament's Pin here). On by default; off, a shelf shows only its books
+-- and the ornaments it deals, and its modules are kept for when it is on.
+function Store.microOnShelf()
+    return Store.read("micro_on_shelf") ~= false
+end
+
 -- Kill switch: true while ANY surface is on. When false the micro-module
 -- registry scan / loader is skipped entirely (no rendering, no async fetches).
 function Store.microAnyEnabled()
     return Store.microInStartMenu() or Store.microInHero() or Store.microFullscreenButton()
+        or Store.microOnShelf()
 end
 
 -- saveDeferred(key, value): in-memory write only -- no flush. For hot-path
@@ -274,14 +448,20 @@ end
 function Store.saveDeferred(key, value)
     local s = _open()
     local sub = subStoreFor(key)
+    if sub then _dropOldPlace(s, key) end
     if sub then sub.saveDeferred(key, value); _generation = _generation + 1; return end
     s:saveSetting(key, value)
+    _main_pending = true
     _generation = _generation + 1
 end
 
 function Store.delete(key)
     local s = _open()
     local sub = subStoreFor(key)
+    if sub then _dropOldPlace(s, key) end
+    if sub ~= nil and sub == _pos then
+        sub.saveDeferred(key, nil); _flushPos(); _generation = _generation + 1; return
+    end
     if sub then sub.delete(key); _generation = _generation + 1; return end
     s:delSetting(key)
     s:flush()
@@ -290,17 +470,30 @@ end
 
 function Store.flush()
     if _settings then _settings:flush() end
+    _main_pending = false
+    _flushPos()
 end
 
+-- flushPending(): what saveDeferred left in memory: the place's own file,
+-- and the main file only when a deferred main key is waiting. The shelf's
+-- paging save (a pinch's columns ride it too).
+function Store.flushPending()
+    _flushPos()
+    if _main_pending and _settings then
+        _settings:flush()
+        _main_pending = false
+    end
+end
+
+-- Through read() for a routed key: it falls back to the place an earlier
+-- version kept it in (POSITION_KEYS), as read() does.
 function Store.isTrue(key)
-    local sub = subStoreFor(key)
-    if sub then _open(); return sub.read(key) == true end
+    if subStoreFor(key) then return Store.read(key) == true end
     return _open():isTrue(key)
 end
 
 function Store.nilOrTrue(key)
-    local sub = subStoreFor(key)
-    if sub then _open(); local v = sub.read(key); return v == nil or v == true end
+    if subStoreFor(key) then local v = Store.read(key); return v == nil or v == true end
     return _open():nilOrTrue(key)
 end
 

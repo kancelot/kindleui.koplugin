@@ -114,8 +114,20 @@ function FolderStack:init()
     -- as shelf_row does for a book. Without this the card kept the capped
     -- height and the cover stretched to fill it -- tall and narrow on device.
     local card_y = 0
+    -- Custom folder image (#70), resolved here rather than where it is drawn
+    -- (below) because it decides the card's shape as well as its picture.
+    local custom_image_path
+    if want_art and self.folder and self.folder.path then
+        custom_image_path = ImageSource.resolveFolderImage(self.folder.path)
+    end
     if BookshelfSettings.isTrue("true_cover_aspect") and not show_cardboard then
-        local _front = self.folder and self.folder.first_book
+        -- A folder with its own image takes that image's shape, not its first
+        -- book's: the image is what is drawn, and a reader who gives every
+        -- folder a picture of one shape wants tiles of one size (issue 402).
+        local tag = custom_image_path and ImageSource.imageSizeTag
+                    and ImageSource.imageSizeTag(custom_image_path)
+        local _front = tag and { cover_sizetag = tag }
+                       or (self.folder and self.folder.first_book)
         if _front then
             art_h = SpineWidget.trueAspectBoxHeight(art_w, _front, art_h)
         end
@@ -140,19 +152,33 @@ function FolderStack:init()
     -- present sections as first-class artwork. Auto-detect short
     -- circuits to nil for empty / missing folders so the empty-
     -- folder branch below still triggers when appropriate.
-    local custom_image_path
-    if want_art and self.folder and self.folder.path then
-        custom_image_path = ImageSource.resolveFolderImage(self.folder.path)
-    end
 
     -- Built up front (not just when composing children below) so cover_floor
     -- -- the slot-local y where the cardboard body begins -- is known
     -- before the book cover renders. Always safe: label/geometry depend
     -- only on width + label text, not on what's drawn underneath.
+    -- How much of the slot the COVER is leaving for its drop shadow, so the
+    -- cardboard reserves exactly the same and keeps sharing the cover's right
+    -- and bottom edges (see the comment on the book layer below, which relies
+    -- on that shared edge for the folder's shadow).
+    --
+    -- Mirrors SpineWidget:_cardDimensions, carve-out included: the Text style
+    -- passes flat_card, which suppresses the shadow but KEEPS the reservation
+    -- so the tile stays aligned with the cardboard around it. Getting that
+    -- wrong the other way would move every Text tile.
+    local BookshelfSettings = require("lib/bookshelf_settings_store")
+    local no_shadow   = BookshelfSettings.read("cover_no_shadow", false) == true
+    local cover_flat  = StackDisplay.isTextOnly(display_mode)
+    -- See the note in bookshelf_series_stack: a stack keeps its shadow (#362).
+    local keep_shadow = cover_flat or display_mode == StackDisplay.STACK
+    local shadow_res  = (no_shadow and not keep_shadow) and 0
+                        or FolderCard.SHADOW_OFFSET
+
     local folder_widget, label_widget, cover_floor = FolderCard.build{
-        width  = art_w,
-        height = self.height,
-        label  = self.folder and self.folder.label or "",
+        width          = art_w,
+        height         = self.height,
+        label          = self.folder and self.folder.label or "",
+        shadow_reserve = shadow_res,
     }
 
     -- Book layer: full-slot SpineWidget. Its internal drop shadow paints
@@ -177,6 +203,7 @@ function FolderStack:init()
         local bb = ImageSource.loadImage(custom_image_path, slot_w, slot_h)
         if bb then
             book_widget = SpineWidget:new{
+                force_shadow     = (display_mode == StackDisplay.STACK) or nil,
                 book = {
                     title     = self.folder and self.folder.label or "",
                     has_cover = true,
@@ -214,6 +241,7 @@ function FolderStack:init()
                                           art_h - FolderCard.SHADOW_OFFSET)
         if bb then
             book_widget = SpineWidget:new{
+                force_shadow     = (display_mode == StackDisplay.STACK) or nil,
                 book = { title = self.folder and self.folder.label or "",
                          has_cover = true },
                 cover_bb            = bb,
@@ -237,9 +265,12 @@ function FolderStack:init()
             -- inside renders at its own aspect, top-anchored (cover_align_top),
             -- floored at cover_floor so it always reaches under the cardboard.
             book_widget = SpineWidget:new{
+                force_shadow     = (display_mode == StackDisplay.STACK) or nil,
                 book             = self.folder.first_book,
                 width            = art_w,
                 height           = art_h,
+                -- A source's title with something of it downloaded.
+                mark_downloaded  = SpineWidget.wantsDownloadedMark(self.folder) or nil,
                 -- ONLY under the cardboard. cover_align_top top-anchors a
                 -- shorter-than-box cover and background-fills the remainder,
                 -- and that remainder is invisible only because the cardboard
@@ -263,6 +294,7 @@ function FolderStack:init()
             -- identifiable before it is opened.
             is_label_placeholder = true
             book_widget = SpineWidget:new{
+                force_shadow     = (display_mode == StackDisplay.STACK) or nil,
                 -- Text style reads as a button, not a book (see flat_card).
                 flat_card        = StackDisplay.isTextOnly(display_mode),
                 book             = { title  = self.folder and self.folder.label or "",

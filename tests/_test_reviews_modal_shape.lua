@@ -27,16 +27,16 @@ t.test("the Reviews tab's scroller yields swipe-down at the top", function()
     -- onScrollText claims every south swipe even at the top, so swipe-down
     -- close (issue 338) worked on every tab except Reviews. Pin that the
     -- builder routes through modal:_scroller, the yielding factory.
-    local f = io.open("lib/bookshelf_widget.lua", "r")
-    assert(f, "cannot read bookshelf_widget.lua")
-    local wsrc = f:read("*a")
-    f:close()
-    local i = wsrc:find("function BookshelfWidget:_buildReviewsTab", 1, true)
-    assert(i, "_buildReviewsTab went missing")
+    local wsrc = dofile("tests/_widget_source.lua")
+    -- Both review bodies (Hardcover's and the reader's own) build through
+    -- _headedHtmlBody, so that is where the scroller is made.
+    assert(wsrc:find("function BookshelfWidget:_buildReviewsTab", 1, true), "_buildReviewsTab went missing")
+    local i = wsrc:find("function BookshelfWidget:_headedHtmlBody", 1, true)
+    assert(i, "_headedHtmlBody went missing")
     local j = wsrc:find("\nend", i, true) or #wsrc
     local body = wsrc:sub(i, j)
     assert(body:find("modal:_scroller(", 1, true),
-        "_buildReviewsTab must build its scroller through modal:_scroller")
+        "_headedHtmlBody must build its scroller through modal:_scroller")
 end)
 
 t.test("Open leads the row and Close holds the far-right corner", function()
@@ -47,7 +47,8 @@ t.test("Open leads the row and Close holds the far-right corner", function()
     -- on-screen order.
     local close = src:find('text = _("Close"),', 1, true)
     local zoom  = src:find("ZOOM_IN_GLYPH,", 1, true)
-    local open  = src:find('text = _("Open"),', 1, true)
+    -- (a caller may relabel it: a source's record says "Download and open")
+    local open  = src:find('text = self.open_text or _("Open"),', 1, true)
     assert(close and zoom and open, "a footer button went missing")
     assert(open < zoom, "Open must sit BEFORE the zoom controls")
     assert(zoom < close, "Close must hold the far-right corner")

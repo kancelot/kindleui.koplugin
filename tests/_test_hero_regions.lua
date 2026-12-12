@@ -10,6 +10,12 @@ _G.G_reader_settings = {
     delSetting  = function() end,
 }
 
+-- The layout lives in bookshelf's own settings since 5.3.
+package.loaded["lib/bookshelf_settings_store"] = {
+    read = function(k) if k == "hero_regions" then return stored end end,
+    save = function(k, v) if k == "hero_regions" then stored = v end end,
+    delete = function(k) if k == "hero_regions" then stored = nil end end,
+}
 local Regions = dofile("lib/bookshelf_hero_regions.lua")
 
 local pass, fail = 0, 0
@@ -142,6 +148,39 @@ test("tags region: a stored false category overrides the default", function()
     -- Unset categories still fall through to the true default.
     eq(t.show_genres, true,  "show_genres default")
     eq(t.alignment, "center", "alignment override")
+end)
+
+-- The line editor's preview on the status strip (expanded shelf, micro
+-- modules) rebuilds the shelf from read(), so the draft has to be what read()
+-- answers until the editor ends; nothing is written meanwhile.
+test("preview: read() answers with the draft, nothing written", function()
+    Regions.write("status", { template = "saved", font_size = 14 })
+    Regions.preview("status", { template = "draft", font_size = 24 })
+    eq(Regions.read().status.font_size, 24, "the draft's size")
+    eq(Regions.read().status.template, "draft", "the draft's template")
+    eq(stored.status.font_size, 14, "the draft was written")
+    eq(Regions.read().title.template, Regions.DEFAULTS.title.template, "another region took the draft")
+    Regions.preview(nil)
+    eq(Regions.read().status.font_size, 14, "preview(nil) left the draft answering")
+end)
+
+test("preview: Save and Cancel end it", function()
+    Regions.preview("status", { template = "draft", font_size = 24 })
+    Regions.write("status", { template = "saved", font_size = 30 })
+    eq(Regions.read().status.font_size, 30, "a saved region kept answering with the draft")
+    Regions.preview("status", { template = "draft", font_size = 24 })
+    Regions.restore("status", nil)
+    eq(Regions.read().status.font_size, Regions.DEFAULTS.status.font_size, "a restored region kept the draft")
+    -- Writing another region does not end this one's preview.
+    Regions.preview("status", { template = "draft", font_size = 24 })
+    Regions.write("title", { template = "%title" })
+    eq(Regions.read().status.font_size, 24, "another region's write ended the preview")
+    Regions.preview(nil)
+end)
+
+test("preview: an unknown region is ignored", function()
+    Regions.preview("nope", { template = "x" })
+    eq(Regions.read().nope, nil)
 end)
 
 print(string.format("\n%d pass, %d fail", pass, fail))

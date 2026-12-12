@@ -200,7 +200,7 @@ end
 function ImageSource.getImageLibraryPath()
     local override = Store.read("image_library_path")
     if type(override) == "string" and override ~= "" then return override end
-    local home = G_reader_settings and G_reader_settings:readSetting("home_dir")
+    local home = require("lib/bookshelf_home_dir").get()
     if type(home) ~= "string" or home == "" then return nil end
     return home:gsub("/+$", "") .. "/.bookshelf-images"
 end
@@ -211,18 +211,6 @@ function ImageSource.setImageLibraryPath(path)
     else
         Store.save("image_library_path", path)
     end
-end
-
--- Returns the expected library filename (without extension) for a
--- (kind, name) pair, so the menu's "Show expected filename" helper can
--- show users exactly what to name a file for auto-discovery to pick
--- it up. Returns nil for unsupported kinds.
-function ImageSource.expectedLibraryStub(kind, name)
-    local subdir = STACK_SUBDIRS[kind]
-    if not subdir or type(name) ~= "string" or name == "" then return nil end
-    local lib = ImageSource.getImageLibraryPath()
-    if not lib then return nil end
-    return lib:gsub("/+$", "") .. "/" .. subdir .. "/" .. name
 end
 
 local function _stackOverridesTable()
@@ -277,16 +265,54 @@ local function _autoDiscoverStackImage(kind, name)
         memo[dkey] = dir_ok
     end
     if not dir_ok then return nil end
+    -- One listing of the folder, indexed by lower-cased file name, instead of
+    -- a stat per candidate: up to 16 per stack (two spellings x eight
+    -- extensions), paid for every new stack on a page -- 9% of a Genres page
+    -- turn on a PW5 with an image library (jit.p). Lower-cased because the
+    -- stats were effectively case-blind where most readers keep their images
+    -- (FAT/exFAT storage); the listed name is returned, so the path is real.
+    local ikey = "idx\1" .. base
+    local index = memo[ikey]
+    if index == nil then
+        index = {}
+        pcall(function()
+            for entry in lfs.dir(base) do
+                if entry ~= "." and entry ~= ".." then index[entry:lower()] = entry end
+            end
+        end)
+        memo[ikey] = index
+    end
     local candidates = { name }
     local slug = _slug(name)
     if slug ~= "" and slug ~= name then
         candidates[#candidates + 1] = slug
     end
+    -- An author's file may be named the other way round: saved as "Osman,
+    -- Richard.jpg" (by hand, or by Find author image online while the shelf
+    -- showed Last, First) and looked up as "Richard Osman" after Author name
+    -- formatting changed, or the reverse. Tried after the name as given, so
+    -- an exact file still wins. Lookups in the listing index, not stats.
+    if kind == "author" then
+        local ok_an, AuthorName = pcall(require, "lib/bookshelf_author_name")
+        if ok_an and AuthorName and AuthorName.formatted then
+            for _i, mode in ipairs({ "first_last", "last_first" }) do
+                local alt = AuthorName.formatted(name, mode)
+                if type(alt) == "string" and alt ~= "" and alt ~= name then
+                    candidates[#candidates + 1] = alt
+                    local alt_slug = _slug(alt)
+                    if alt_slug ~= "" and alt_slug ~= alt then
+                        candidates[#candidates + 1] = alt_slug
+                    end
+                end
+            end
+        end
+    end
     for _, stem in ipairs(candidates) do
         for _, ext in ipairs(LIBRARY_EXTS) do
-            local p = base .. stem .. "." .. ext
-            if lfs.attributes(p, "mode") == "file" then
-                return p
+            local real = index[(stem .. "." .. ext):lower()]
+            if real then
+                local p = base .. real
+                if lfs.attributes(p, "mode") == "file" then return p end
             end
         end
     end
@@ -318,11 +344,41 @@ end
 -- bump) invalidates the entry, and different render sizes don't share
 -- a bb (avoids upscale-from-cache pixel artefacts).
 --
--- LRU eviction at MAX_ENTRIES. A shelf typically shows 8-16 slots; a
--- bounded cache of 64 covers full pagination without unbounded growth.
+-- Bounded by a BYTE budget, with MAX_ENTRIES kept as a count backstop. A
+-- shelf typically shows 8-16 slots, so 64 entries covers full pagination --
+-- but loadImageNative (custom covers, external covers, cover-apply, cover-
+-- grid cells) loads at native size, and a native-size photo can run several
+-- MB. 64 of those could hold well over 100 MB resident, which is why entry
+-- count alone isn't a real bound; see BB_BYTE_BUDGET below.
 local _bb_cache  = {}
 local _bb_order  = {}    -- queue of cache keys, oldest first
+local _bb_sizes  = {}    -- key -> bytes, so evict/overwrite adjust _bb_bytes O(1)
+local _bb_bytes  = 0     -- running sum of resident entry bytes
 local MAX_ENTRIES = 64
+
+-- 8 MiB. Exported so callers/tests can read (and, in principle, tune) the
+-- bound; see bookshelf_scaled_cover_cache's own _byte_budget for the sibling
+-- cache this mirrors.
+ImageSource.BB_BYTE_BUDGET = 8 * 1024 * 1024
+
+-- Resident byte size of a decoded bb -- the same measure
+-- bookshelf_scaled_cover_cache's _bbBytes uses, copied locally rather than
+-- required so the two caches stay decoupled: `stride * height` is the true
+-- C allocation size (bytes-per-row including row padding) when the bb
+-- declares a stride, else width * height * ceil(bpp / 8). All under pcall;
+-- 0 on failure so a malformed bb never breaks accounting.
+local function _bbBytes(bb)
+    if not bb then return 0 end
+    local ok, n = pcall(function()
+        local h = (bb.getHeight and bb:getHeight()) or tonumber(bb.h) or 0
+        local stride = tonumber(bb.stride)
+        if stride and h > 0 then return stride * h end
+        local w   = (bb.getWidth and bb:getWidth()) or 0
+        local bpp = (bb.getBpp and bb:getBpp()) or 8
+        return w * h * math.ceil(bpp / 8)
+    end)
+    return (ok and n) or 0
+end
 
 -- Eviction DROPS THE REFERENCE AND DOES NOT FREE. Callers pass the bb to
 -- ImageWidget with image_disposable=false, on the understanding that the cache
@@ -345,11 +401,142 @@ local MAX_ENTRIES = 64
 -- its own. Slight reclaim latency, no use-after-free. This is the policy
 -- bookshelf_scaled_cover_cache already documents and follows; the two caches
 -- hand bbs to the same widgets and must agree about who may free them.
+--
+-- The bound checked below is bytes first, count second: MAX_ENTRIES only
+-- still matters once the byte budget already binds, as a backstop against a
+-- pathological many-tiny-images case.
 local function _evictIfNeeded()
-    while #_bb_order > MAX_ENTRIES do
+    while #_bb_order > 1
+          and (#_bb_order > MAX_ENTRIES or _bb_bytes > ImageSource.BB_BYTE_BUDGET) do
         local oldest = table.remove(_bb_order, 1)
         _bb_cache[oldest] = nil
+        _bb_bytes = _bb_bytes - (_bb_sizes[oldest] or 0)
+        if _bb_bytes < 0 then _bb_bytes = 0 end
+        _bb_sizes[oldest] = nil
     end
+end
+
+-- Shared insert path for loadImage/loadImageNative: keeps _bb_cache,
+-- _bb_order, _bb_sizes and _bb_bytes consistent in one place, including the
+-- overwrite case (the same key inserted twice) -- subtract the old size
+-- before adding the new one, and don't duplicate the key in _bb_order.
+-- Neither loader's cache-hit check can actually reach the overwrite branch
+-- in practice (a hit on the same key returns early before ever re-
+-- rendering), so this is exposed as ImageSource._bbCachePut for tests to
+-- exercise it directly; see the test-seam block near invalidateCache.
+local function _bbPut(key, bb)
+    if _bb_cache[key] then
+        _bb_bytes = _bb_bytes - (_bb_sizes[key] or 0)
+        if _bb_bytes < 0 then _bb_bytes = 0 end
+    else
+        _bb_order[#_bb_order + 1] = key
+    end
+    _bb_cache[key] = { bb = bb }
+    local size = _bbBytes(bb)
+    _bb_sizes[key] = size
+    _bb_bytes = _bb_bytes + size
+    _evictIfNeeded()
+end
+
+-- ── how big is this file, without decoding it ───────────────────────────────
+--
+-- Both container formats we meet declare their pixel dimensions in a header
+-- near the front of the file, so the size can be read from the first few
+-- hundred bytes instead of from a decoded bitmap. Worth having because the
+-- alternatives are both expensive in the wrong way: decoding to find out
+-- costs the decode we were trying to decide about, and guessing costs an
+-- upscale through MuPDF, which is the direction that corrupts on Kindle.
+--
+--   PNG  -- an 8-byte signature, then the IHDR chunk: 4-byte length, the tag,
+--           then width and height as big-endian 32-bit integers.
+--   JPEG -- SOI, then a chain of segments, each a 0xFF marker byte and a
+--           2-byte length. The frame header (SOF) carries height then width
+--           as big-endian 16-bit integers after a one-byte sample precision.
+--           Every SOF marker in C0..CF is a frame header EXCEPT C4, C8 and CC,
+--           which are the Huffman table, an extension and the arithmetic
+--           coding table -- they are ordinary segments and must be skipped, or
+--           the first quantisation table in the file reads as a picture size.
+--
+-- Returns nil for anything else, for a truncated header, and for a JPEG whose
+-- frame header sits past the window we read (a huge EXIF thumbnail can do
+-- that). nil means "ask the decoder", which is what the callers did before.
+local PROBE_BYTES   = 64 * 1024
+local PNG_SIGNATURE = "\137PNG\r\n\26\n"
+
+local function _u16(s, at)
+    local hi, lo = s:byte(at, at + 1)
+    if not (hi and lo) then return nil end
+    return hi * 256 + lo
+end
+
+local function _u32(s, at)
+    local a, b, c, d = s:byte(at, at + 3)
+    if not (a and b and c and d) then return nil end
+    return ((a * 256 + b) * 256 + c) * 256 + d
+end
+
+local function _pngSize(head)
+    if head:sub(1, 8) ~= PNG_SIGNATURE then return nil end
+    if head:sub(13, 16) ~= "IHDR" then return nil end
+    return _u32(head, 17), _u32(head, 21)
+end
+
+local function _jpegSize(head)
+    if head:sub(1, 2) ~= "\255\216" then return nil end   -- SOI
+    local at = 3
+    while at + 3 <= #head do
+        -- Markers may be preceded by any number of fill bytes.
+        if head:byte(at) ~= 0xFF then return nil end
+        while head:byte(at) == 0xFF do at = at + 1 end
+        local marker = head:byte(at)
+        at = at + 1
+        if not marker then return nil end
+        -- Standalone markers carry no length: the restart set, SOI/EOI, TEM.
+        if (marker >= 0xD0 and marker <= 0xD9) or marker == 0x01 then
+            -- nothing to skip
+        else
+            local seg_len = _u16(head, at)
+            if not seg_len or seg_len < 2 then return nil end
+            if marker >= 0xC0 and marker <= 0xCF
+                    and marker ~= 0xC4 and marker ~= 0xC8 and marker ~= 0xCC then
+                -- length(2) + precision(1), then height then width.
+                local h = _u16(head, at + 3)
+                local w = _u16(head, at + 5)
+                if w and h and w > 0 and h > 0 then return w, h end
+                return nil
+            end
+            at = at + seg_len
+        end
+    end
+    return nil
+end
+
+-- Memoised on (path, mtime): the shelf asks about the same cover on every
+-- render, and the answer only changes when the file does.
+local _size_memo = {}
+local _size_memo_n = 0
+local SIZE_MEMO_MAX = 256
+
+-- probeSize(image_path) -> w, h  (nil when it cannot be read from the header)
+function ImageSource.probeSize(image_path)
+    if type(image_path) ~= "string" or image_path == "" then return nil end
+    local attr = lfs.attributes(image_path)
+    if not attr or attr.mode ~= "file" then return nil end
+    local key = image_path .. "|" .. tostring(attr.modification or 0)
+    local hit = _size_memo[key]
+    if hit then return hit[1], hit[2] end
+    local f = io.open(image_path, "rb")
+    if not f then return nil end
+    local head = f:read(PROBE_BYTES)
+    f:close()
+    if type(head) ~= "string" or #head < 24 then return nil end
+    local w, h = _pngSize(head)
+    if not w then w, h = _jpegSize(head) end
+    if not (w and h and w > 0 and h > 0) then return nil end
+    if _size_memo_n >= SIZE_MEMO_MAX then _size_memo, _size_memo_n = {}, 0 end
+    _size_memo[key] = { w, h }
+    _size_memo_n = _size_memo_n + 1
+    return w, h
 end
 
 -- Load `image_path` and return a BlitBuffer scaled to (w, h). Returns
@@ -377,10 +564,66 @@ function ImageSource.loadImage(image_path, w, h)
                     "err=", tostring(bb))
         return nil
     end
-    _bb_cache[key] = { bb = bb }
-    _bb_order[#_bb_order + 1] = key
-    _evictIfNeeded()
+    _bbPut(key, bb)
     return bb
+end
+
+-- coverCrop(iw, ih, w, h) -> rw, rh, x, y: an iw*ih picture scaled (aspect
+-- kept) to rw*rh, just covering a w*h box, and the (x, y) of the w*h window
+-- cut from it. Wider than the box: the sides go, evenly. Taller: most of the
+-- cut comes off the bottom (a fifth off the top), since a portrait's face is
+-- near its top.
+function ImageSource.coverCrop(iw, ih, w, h)
+    local f = math.max(w / iw, h / ih)
+    local rw = math.max(w, math.floor(iw * f + 0.5))
+    local rh = math.max(h, math.floor(ih * f + 0.5))
+    return rw, rh, math.floor((rw - w) / 2), math.floor((rh - h) / 5)
+end
+
+-- loadImageCover(path, w, h) -> a w*h bb of the picture cropped to fill it,
+-- for author photos: every author card is a book cover's shape, whatever
+-- shape the photo came in (maintainer: "always crop to the same standard
+-- cover aspect ratio"). Before, the photo kept its own shape in a frame and
+-- a true-aspect shelf gave the card that shape too, so a row of authors was
+-- every height. loadImage stretches instead, which squashed them.
+function ImageSource.loadImageCover(image_path, w, h)
+    if type(image_path) ~= "string" or not w or not h or w <= 0 or h <= 0 then
+        return nil
+    end
+    local attr = lfs.attributes(image_path)
+    if not attr or attr.mode ~= "file" then return nil end
+    local tag = ImageSource.imageSizeTag and ImageSource.imageSizeTag(image_path)
+    -- Not `tag and tag:match(...)`: an `and` keeps only its first value.
+    local iw, ih
+    if tag then iw, ih = tag:match("^(%d+)x(%d+)$") end
+    iw, ih = tonumber(iw), tonumber(ih)
+    if not (iw and ih and iw > 0 and ih > 0) then return ImageSource.loadImage(image_path, w, h) end
+    local key = image_path .. "|" .. tostring(attr.modification or 0)
+                .. "|" .. tostring(w) .. "|" .. tostring(h) .. "|cover"
+    local hit = _bb_cache[key]
+    if hit then return hit.bb end
+    local rw, rh, x, y = ImageSource.coverCrop(iw, ih, w, h)
+    local ok, out = pcall(function()
+        local Blitbuffer = require("ffi/blitbuffer")
+        local photo = RenderImage:renderImageFile(image_path, false, rw, rh)
+        if not photo then return nil end
+        -- The decoder may round the size it was asked for; cut from what
+        -- it gave, never past its edge.
+        local pw, ph = photo:getWidth(), photo:getHeight()
+        x = math.max(0, math.min(x, pw - w))
+        y = math.max(0, math.min(y, ph - h))
+        local canvas = Blitbuffer.new(w, h, photo:getType())
+        canvas:fill(Blitbuffer.COLOR_WHITE)
+        canvas:blitFrom(photo, 0, 0, x, y, math.min(w, pw), math.min(h, ph))
+        photo:free()
+        return canvas
+    end)
+    if not ok or not out then
+        logger.warn("[bookshelf image] failed to crop", image_path, "err=", tostring(out))
+        return ImageSource.loadImage(image_path, w, h)
+    end
+    _bbPut(key, out)
+    return out
 end
 
 -- Load at the image's native size, without scaling -- so the bb keeps its true
@@ -406,9 +649,7 @@ function ImageSource.loadImageNative(image_path)
                     "err=", tostring(bb))
         return nil
     end
-    _bb_cache[key] = { bb = bb }
-    _bb_order[#_bb_order + 1] = key
-    _evictIfNeeded()
+    _bbPut(key, bb)
     return bb
 end
 
@@ -422,7 +663,12 @@ end
 local _size_tag_memo = {}
 function ImageSource.imageSizeTag(path)
     if type(path) ~= "string" or path == "" then return nil end
-    local memo = _size_tag_memo[path]
+    -- Keyed on the file's mtime too: a folder's cover.jpg can be replaced in
+    -- place by a differently shaped picture, and the true-aspect tile has to
+    -- follow it the way loadImage's cache does.
+    local mtime = lfs.attributes(path, "modification") or 0
+    local mkey = path .. "\0" .. tostring(mtime)
+    local memo = _size_tag_memo[mkey]
     if memo ~= nil then return memo or nil end
     local w, h
     local ok = pcall(function()
@@ -462,10 +708,10 @@ function ImageSource.imageSizeTag(path)
     end)
     if ok and w and h and w > 0 and h > 0 then
         local tag = w .. "x" .. h
-        _size_tag_memo[path] = tag
+        _size_tag_memo[mkey] = tag
         return tag
     end
-    _size_tag_memo[path] = false
+    _size_tag_memo[mkey] = false
     return nil
 end
 
@@ -482,8 +728,27 @@ function ImageSource.invalidateCache()
         _bb_cache[k] = nil
     end
     _bb_order = {}
+    _bb_sizes = {}
+    _bb_bytes = 0
     _resolve_memo = {}
     _resolve_gen  = -1
 end
+
+-- Test seams (not used by production code, bar _bbCachePut -- see the note
+-- above _bbPut): _bbCacheStats() reports current occupancy for tests and
+-- diagnostics; _bbCacheReset() empties the bb cache between test cases.
+function ImageSource._bbCacheStats()
+    return { n = #_bb_order, bytes = _bb_bytes, budget = ImageSource.BB_BYTE_BUDGET,
+             max_entries = MAX_ENTRIES }
+end
+
+function ImageSource._bbCacheReset()
+    _bb_cache = {}
+    _bb_order = {}
+    _bb_sizes = {}
+    _bb_bytes = 0
+end
+
+ImageSource._bbCachePut = _bbPut
 
 return ImageSource

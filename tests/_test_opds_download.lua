@@ -62,7 +62,7 @@ package.loaded["socket/http"] = {
     request = function(reqt)
         requests[#requests + 1] = { url = reqt.url, user = reqt.user,
                                     password = reqt.password,
-                                    headers = reqt.headers }
+                                    headers = reqt.headers, method = reqt.method }
         local resp = http_responses[reqt.url] or { code = 200, body = "" }
         if reqt.sink then
             if resp.body and resp.body ~= "" then reqt.sink(resp.body) end
@@ -71,6 +71,7 @@ package.loaded["socket/http"] = {
         return 1, resp.code, resp.headers or {}, resp.status
     end,
 }
+package.loaded["socket.http"] = package.loaded["socket/http"]
 package.loaded["ltn12"] = {
     sink = {
         -- Matches real ltn12.sink.file: a nil chunk closes the handle.
@@ -78,6 +79,12 @@ package.loaded["ltn12"] = {
             return function(chunk)
                 if not chunk then handle:close(); return 1 end
                 return handle:write(chunk)
+            end
+        end,
+        table = function(out)
+            return function(chunk)
+                if chunk then out[#out + 1] = chunk end
+                return 1
             end
         end,
     },
@@ -94,6 +101,37 @@ package.loaded["socketutil"] = {
     FILE_BLOCK_TIMEOUT  = 15, FILE_TOTAL_TIMEOUT  = 60,
     set_timeout = function(_self, b, t) timeout_calls[#timeout_calls + 1] = { b, t } end,
     reset_timeout = function() end,
+}
+package.loaded["util"] = {
+    getFileNameSuffix = function(filename)
+        return type(filename) == "string" and filename:match("%.([^.]+)$") or nil
+    end,
+    urlDecode = function(value)
+        return value and value:gsub("%%(%x%x)", function(hex)
+            return string.char(tonumber(hex, 16))
+        end)
+    end,
+    -- Copied VERBATIM from KOReader's frontend/util.lua. The filename tests
+    -- below are parity claims against the stock OPDS browser, so a
+    -- paraphrase here would let us pass while diverging on device.
+    replaceAllInvalidChars = function(str)
+        if str then
+            str = str:gsub('[\\/:*?"<>|]', '_')
+            str = str:gsub("[.%s]+$", "")
+            return str
+        end
+    end,
+}
+-- KOReader's DocumentRegistry, as far as the filename code asks it: can a
+-- file with this suffix be opened. The extensions its providers register.
+local OPENABLE = {}
+for ext in ("epub epub3 fb2 fb3 mobi azw azw3 pdb prc pdf xps oxps djvu djv cbz cbr cbt "
+        .. "doc docx odt rtf chm txt html htm xhtml xml zip htmlz"):gmatch("%S+") do OPENABLE[ext] = true end
+package.loaded["document/documentregistry"] = {
+    hasProvider = function(_self, file)
+        local ext = type(file) == "string" and file:match("%.([^.]+)$")
+        return ext ~= nil and OPENABLE[ext:lower()] == true
+    end,
 }
 package.loaded["logger"] = { dbg = function() end, info = function() end,
                              warn = function() end, err = function() end }
@@ -307,6 +345,19 @@ t.test("the feed filter and the download extension map are ONE table", function(
     end
 end)
 
+-- #592: a comics catalog labels its CBZs application/zip. KOReader's own
+-- browser takes the link's suffix first when it can open that kind of file,
+-- and the type only after (OPDSBrowser.getFiletype); a .zip is not a comic,
+-- so the book never showed on the shelf.
+t.test("filenameFor: a link's own openable suffix wins over its type (#592)", function()
+    local rec = { title = "Vol 1" }
+    eq(D.filenameFor(rec, { type = "application/zip", href = "http://x/files/vol1.cbz" }), "Vol 1.cbz")
+    eq(D.filenameFor(rec, { type = "application/zip", href = "http://x/files/vol1.CBZ?token=9" }), "Vol 1.cbz")
+    -- A suffix KOReader cannot open is not a format: the type decides.
+    eq(D.filenameFor(rec, { type = "application/epub+zip", href = "http://x/get.php?id=3" }), "Vol 1.epub")
+    eq(D.filenameFor(rec, { type = "application/epub+zip", href = "http://x/book/3" }), "Vol 1.epub")
+end)
+
 t.test("filenameFor: unknown type falls back to the URL path's own extension", function()
     local rec = { title = "Weird Format" }
     local acq = { type = "application/x-something-odd", href = "http://x/dl/book.azw3" }
@@ -341,6 +392,29 @@ local function reset()
     for i = #removed_paths, 1, -1 do removed_paths[i] = nil end
     for i = #timeout_calls, 1, -1 do timeout_calls[i] = nil end
 end
+
+t.test("serverFilename: matches stock precedence and URL-decodes Content-Disposition", function()
+    reset()
+    local u = "https://example.com/download/opaque"
+    http_responses[u] = {
+        code = 200,
+        headers = { ["content-disposition"] = 'attachment; filename="%E5%8D%81%E4%BA%8C%E5%9B%BD%E8%AE%B0.epub"' },
+    }
+    eq(D.serverFilename(u, nil, "u", "p"), "十二国记.epub")
+    eq(requests[#requests].method, "HEAD", "server filename lookup must use HEAD")
+end)
+
+t.test("serverFilename: falls back to redirect then URL, adding a supported extension", function()
+    reset()
+    local redirected = "https://example.com/download/opaque"
+    http_responses[redirected] = { code = 302, headers = { location = "https://cdn/x/%E4%B9%A6" } }
+    eq(D.serverFilename(redirected, "application/epub+zip"), "书.epub")
+
+    reset()
+    local plain = "https://example.com/download/%E4%B9%A6?token=1"
+    http_responses[plain] = { code = 404 }
+    eq(D.serverFilename(plain, "application/epub+zip"), "书.epub")
+end)
 
 t.test("download: a 200 response writes the body atomically (tmp then rename)", function()
     reset()
@@ -938,6 +1012,83 @@ t.test("filenameFor: the author prefix survives the title fallback", function()
     eq(D.filenameFor({ author = "Frank Herbert" },
                      { type = "application/epub+zip", href = "http://x/get" }),
        "Frank Herbert - book.epub")
+end)
+
+-- ============ filenameFor: invalid characters (#389) ============
+-- The stock OPDS browser runs util.replaceAllInvalidChars on the whole
+-- "<author> - <title>" string, UNCONDITIONALLY, before getSafeFilename ever
+-- sees it (OPDSBrowser:getFileName). We relied on getSafeFilename alone -- and
+-- that one picks its replacement function by FILESYSTEM: everything on vfat or
+-- Android, slashes only everywhere else.
+--
+-- So on ext4 (a reMarkable, a Linux desktop) a title with a colon kept it, and
+-- the stock browser's copy of the same book did not. The two names never met,
+-- which is #336 all over again: Bookshelf could not see that the book it was
+-- about to download was already sitting there under the stock name.
+--
+-- The old code carried a comment betting that "both dominant device families
+-- mount the download dir vfat, where the two agree". #389 is a reMarkable.
+
+t.test("filenameFor: a colon becomes an underscore, as the stock browser does", function()
+    -- The reporter's example, verbatim.
+    eq(D.filenameFor({ title = "A Book: A Novel" },
+                     { type = "application/epub+zip", href = "http://x/get" }),
+       "A Book_ A Novel.epub")
+end)
+
+t.test("filenameFor: every character the stock browser replaces", function()
+    local acq = { type = "application/epub+zip", href = "http://x/get" }
+    for _, ch in ipairs({ "\\", "/", ":", "*", "?", '"', "<", ">", "|" }) do
+        local got = D.filenameFor({ title = "A" .. ch .. "B" }, acq)
+        eq(got, "A_B.epub", "character " .. ch .. " was not replaced")
+    end
+end)
+
+t.test("filenameFor: an invalid character in the AUTHOR is replaced too", function()
+    -- The stock browser sanitises after joining, so the author half is covered
+    -- by the same pass. A feed that writes "Smith, J: ed." must not escape it.
+    eq(D.filenameFor({ title = "Dune", author = "Herbert: Frank" },
+                     { type = "application/epub+zip", href = "http://x/get" }),
+       "Herbert_ Frank - Dune.epub")
+end)
+
+t.test("filenameFor: trailing dots and spaces are trimmed from the stem only", function()
+    -- replaceAllInvalidChars also strips [.%s]+$ -- and it must run BEFORE the
+    -- extension is appended, or it would eat the dot that separates it.
+    local acq = { type = "application/epub+zip", href = "http://x/get" }
+    eq(D.filenameFor({ title = "Book." }, acq), "Book.epub")
+    eq(D.filenameFor({ title = "Book   " }, acq), "Book.epub")
+    eq(D.filenameFor({ title = "Book . . " }, acq), "Book.epub")
+end)
+
+t.test("filenameFor: a clean title is left exactly as it was", function()
+    -- The sanitiser must not become a second renaming event for the books
+    -- that were already landing correctly.
+    local acq = { type = "application/epub+zip", href = "http://x/get" }
+    eq(D.filenameFor({ title = "Dune", author = "Frank Herbert" }, acq),
+       "Frank Herbert - Dune.epub")
+    eq(D.filenameFor({ title = "Zero K" }, acq), "Zero K.epub")
+end)
+
+t.test("filenameFor: parity with the stock browser's own construction", function()
+    -- Build the name the way OPDSBrowser does and require ours to match:
+    --   getFileName      -> replaceAllInvalidChars(author .. " - " .. title)
+    --   getLocalDownloadPath -> filename .. "." .. filetype:lower()
+    local util = package.loaded["util"]
+    local cases = {
+        { "Frank Herbert", "Dune: Messiah" },
+        { "Le Guin, Ursula K.", "The Dispossessed" },
+        { nil,                 "What? A Novel" },
+        { "A/B",               "C:D" },
+    }
+    for _, c in ipairs(cases) do
+        local author, title = c[1], c[2]
+        local stem = author and (author .. " - " .. title) or title
+        local want = util.replaceAllInvalidChars(stem) .. ".epub"
+        eq(D.filenameFor({ title = title, author = author },
+                         { type = "application/epub+zip", href = "http://x/get" }),
+           want, "parity for " .. tostring(author) .. " / " .. title)
+    end
 end)
 
 -- ================== mappedDest ==================

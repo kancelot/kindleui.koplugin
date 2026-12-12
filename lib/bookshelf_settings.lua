@@ -14,7 +14,12 @@ local _            = require("lib/bookshelf_i18n").gettext
 local Focus        = require("lib/bookshelf_focus")
 
 local BookshelfSettings = require("lib/bookshelf_settings_store")
+local Marks        = require("lib/bookshelf_cover_marks")
 local BFont        = require("lib/bookshelf_fonts")
+local Space        = require("lib/bookshelf_space")
+-- Up here, not beside ICON_RESET: the Theme menu's rows above that use it
+-- too, and a local declared below a function reads nil in it.
+local MenuIcons    = require("lib/bookshelf_menu_icons")
 
 -- ─── Settings singleton ───────────────────────────────────────────────────────
 
@@ -42,6 +47,24 @@ local function refreshReaderLauncher()
     end
 end
 
+-- Re-setup the in-reader status line after its switch is flipped, so it
+-- appears or disappears immediately rather than on the next book open. Same
+-- module lookup as refreshReaderLauncher above; no-op outside the reader.
+local function refreshReaderStatusLine()
+    local rd = package.loaded["apps/reader/readerui"]
+    rd = rd and rd.instance
+    if not rd then return end
+    for _i, m in ipairs(rd) do
+        if type(m) == "table" and type(m._setupReaderStatusLine) == "function" then
+            pcall(function() m:_setupReaderStatusLine() end)
+            -- Registering a view module does not dirty the reader, so without
+            -- this the strip would only appear on the next page turn.
+            pcall(function() UIManager:setDirty(rd, "ui") end)
+            return
+        end
+    end
+end
+
 -- ─── Toggle helpers ───────────────────────────────────────────────────────────
 
 local function isTrue(key)
@@ -62,27 +85,60 @@ end
 -- catalogue (defined in tokens.lua). Each row inserts its token at the
 -- cursor of the open `dialog` and dismisses the picker; the parent dialog
 -- stays open so the user can continue editing.
--- Public entry point: try the bookends LibraryModal for a richer picker
--- when the bookends plugin is installed; otherwise fall back to a Menu.
-function Settings:_pickToken(dialog)
-    local ok, LibraryModal = pcall(require, "menu.library_modal")
+-- Public entry point. Uses OUR OWN LibraryModal, not bookends's.
+--
+-- This used to `require("menu.library_modal")` -- bookends's copy -- because
+-- back then bookshelf had no shell of its own. It does now
+-- (lib/bookshelf_library_modal.lua, ported from that same file), and every
+-- other picker in the plugin already uses it: the icons library, the folder
+-- picker, the module picker, the chip editor.
+--
+-- Leaving this one call site pointed at bookends meant the token picker got a
+-- DIFFERENT shell depending on whether bookends happened to be installed --
+-- and the two have since diverged. Our port gained swipe-to-page and grid
+-- dpad navigation; bookends's has neither. So swipe paging worked in the icon
+-- picker and silently did nothing in the token picker, on exactly the machines
+-- that have both plugins. Same shell for everyone removes the whole class.
+--
+-- The Menu fallback below is now only reachable if the bundled module fails to
+-- load at all, i.e. a broken install; it is kept as a safety net rather than
+-- as a supported path.
+--
+-- `filter` (optional): function(catalogue_entry) -> false to leave a token
+-- out, for a surface that can only ignore some of them (the cover label has
+-- no use for style tags or %bar). Both pickers honour it, and a category
+-- chip left with nothing to show goes with it.
+function Settings:_pickToken(dialog, filter)
+    local ok, LibraryModal = pcall(require, "lib/bookshelf_library_modal")
     if ok and LibraryModal then
-        return self:_pickTokenViaLibraryModal(LibraryModal, dialog)
+        return self:_pickTokenViaLibraryModal(LibraryModal, dialog, filter)
     end
-    return self:_pickTokenFallback(dialog)
+    return self:_pickTokenFallback(dialog, filter)
 end
 
--- Bookends-soft-dependency picker. Reuses bookends's LibraryModal shell
--- (chip strip, search, paginated list, footer actions) but feeds it OUR
--- bookshelf-scoped catalogue and renders rows with a live preview using
--- our own Tokens.expand. Bookends's TokensLibrary can't be reused
--- directly because its row renderer calls bookends's Tokens engine
--- (different signature), and its catalogue includes Reader-context
--- tokens we deliberately exclude.
-function Settings:_pickTokenViaLibraryModal(LibraryModal, dialog)
+-- The catalogue a picker shows: all of it, or what `filter` keeps.
+local function _pickerCatalogue(filter)
+    local Tokens = require("lib/bookshelf_tokens")
+    if type(filter) ~= "function" then return Tokens.CATALOGUE end
+    local out = {}
+    for _i, t in ipairs(Tokens.CATALOGUE) do
+        if filter(t) ~= false then out[#out + 1] = t end
+    end
+    return out
+end
+
+-- Renders the catalogue into the shared LibraryModal shell (chip strip,
+-- search, paginated list, footer actions), feeding it OUR bookshelf-scoped
+-- catalogue and rows with a live preview from our own Tokens.expand.
+-- Bookends's TokensLibrary can't be reused directly even when that plugin IS
+-- installed: its row renderer calls bookends's Tokens engine (different
+-- signature), and its catalogue includes Reader-context tokens we
+-- deliberately exclude. Takes the shell as an argument so the fallback path
+-- and the tests can hand it a different one.
+function Settings:_pickTokenViaLibraryModal(LibraryModal, dialog, filter)
     local Tokens          = require("lib/bookshelf_tokens")
     local Font            = require("ui/font")
-    local TextWidget      = require("ui/widget/textwidget")
+    local TextWidget      = require("lib/bookshelf_colour_text")
     local VerticalGroup   = require("ui/widget/verticalgroup")
     local VerticalSpan    = require("ui/widget/verticalspan")
     local LeftContainer   = require("ui/widget/container/leftcontainer")
@@ -104,12 +160,33 @@ function Settings:_pickTokenViaLibraryModal(LibraryModal, dialog)
         { key = "Logic",    label = _("Logic") },
         { key = "Style",    label = _("Style") },
     }
+    local catalogue = _pickerCatalogue(filter)
+    -- Tokens a patch or plugin registered sit under its id (Tokens.register).
+    do
+        local known = {}
+        for _i, c in ipairs(CHIPS) do known[c.key] = true end
+        for _i, t in ipairs(catalogue) do
+            if t.owner and not known[t.category] then
+                known[t.category] = true
+                CHIPS[#CHIPS + 1] = { key = t.category, label = t.category }
+            end
+        end
+    end
+    if catalogue ~= Tokens.CATALOGUE then
+        local present = {}
+        for _i, t in ipairs(catalogue) do present[t.category] = true end
+        local kept = {}
+        for _i, c in ipairs(CHIPS) do
+            if c.key == "all" or present[c.key] then kept[#kept + 1] = c end
+        end
+        CHIPS = kept
+    end
     local active_chip = "all"
     local search_query
 
     local function items()
         local out = {}
-        for _i, t in ipairs(Tokens.CATALOGUE) do
+        for _i, t in ipairs(catalogue) do
             if active_chip == "all" or t.category == active_chip then
                 if not search_query or #search_query < 2 then
                     out[#out + 1] = t
@@ -152,7 +229,7 @@ function Settings:_pickTokenViaLibraryModal(LibraryModal, dialog)
         config = {
             title = _("Insert token"),
             help_title = _("Bookshelf tokens"),
-            help_text = _([==[Tokens are placeholders that get replaced with live data when the book detail view or status line renders.
+            help_text = _([==[Tokens are placeholders that get replaced with live data when the top panel or status line renders.
 
   %title — %book_pct
   → Dune — 36%
@@ -187,13 +264,15 @@ Wrap content in [if:foo]…[/if] to show it only when the token has a value. Add
             item_count = function() return #items() end,
             item_at    = function(idx) return items()[idx] end,
             row_renderer = function(item, dimen)
-                local inner_pad = Screen:scaleBySize(12)
+                local inner_pad = Space.px(12)
                 local content_w = dimen.w - 2 * inner_pad - 2 * Size.border.thin
                 local preview = ""
                 if preview_book and item.token and not item.token:match("^%[") then
                     local ok2, val = pcall(Tokens.expand, item.token, preview_book, preview_state)
                     if ok2 and val and val ~= "" and val ~= item.token then
-                        if #val > 28 then val = val:sub(1, 27) .. "…" end
+                        if #val > 28 then
+                            val = require("lib/bookshelf_cover_label").utf8Cut(val, 27) .. "…"
+                        end
                         preview = "    \xe2\x86\x92 " .. val
                     end
                 end
@@ -215,7 +294,7 @@ Wrap content in [if:foo]…[/if] to show it only when the token has a value. Add
                 local stack = VerticalGroup:new{
                     align = "left",
                     desc_w,
-                    VerticalSpan:new{ width = Screen:scaleBySize(4) },
+                    VerticalSpan:new{ width = Space.px(4) },
                     tok_w,
                 }
                 -- Card-style frame: thin border, rounded corners, white bg.
@@ -223,7 +302,7 @@ Wrap content in [if:foo]…[/if] to show it only when the token has a value. Add
                 -- matches when bookends is installed.
                 local card_frame = FrameContainer:new{
                     bordersize     = Size.border.thin,
-                    radius         = Size.radius.default,
+                    radius         = Space.radius.default,
                     padding        = 0,
                     padding_left   = inner_pad,
                     padding_right  = inner_pad,
@@ -252,12 +331,14 @@ Wrap content in [if:foo]…[/if] to show it only when the token has a value. Add
                 end
                 return row
             end,
+            header_actions = {
+                { key = "help", label = _("Help"), on_tap = function()
+                    if modal then modal:_showHelp() end
+                end },
+            },
             footer_actions = {
                 { key = "close", label = _("Close"), on_tap = function()
                     if modal then UIManager:close(modal); modal = nil end
-                end },
-                { key = "help", label = _("Help"), on_tap = function()
-                    if modal then modal:_showHelp() end
                 end },
             },
         },
@@ -269,7 +350,7 @@ end
 -- UIManager:show offset so Menu's own onCloseAllMenus (which does
 -- UIManager:close(self)) finds the Menu in the window stack and tap-outside
 -- dismissal works.
-function Settings:_pickTokenFallback(dialog)
+function Settings:_pickTokenFallback(dialog, filter)
     local Menu   = require("ui/widget/menu")
     local Screen = require("device").screen
     local Tokens = require("lib/bookshelf_tokens")
@@ -284,7 +365,7 @@ function Settings:_pickTokenFallback(dialog)
 
     local items = {}
     local current_cat
-    for _i, t in ipairs(Tokens.CATALOGUE) do
+    for _i, t in ipairs(_pickerCatalogue(filter)) do
         if t.category ~= current_cat then
             current_cat = t.category
             items[#items + 1] = {
@@ -396,7 +477,10 @@ function Settings:_heroSubItems(keys)
                 -- the brace modifiers are stripped before expansion.
                 local preview = Tokens.menuPreview(resolved.template, book, state)
                 if preview == "" then return label end
-                if #preview > 36 then preview = preview:sub(1, 35) .. "\xE2\x80\xA6" end
+                if #preview > 36 then
+                    local CoverLabel = require("lib/bookshelf_cover_label")
+                    preview = CoverLabel.utf8Cut(preview, 35) .. "\xE2\x80\xA6"
+                end
                 return label .. ": " .. preview
             end,
             checked_func = function()
@@ -405,19 +489,21 @@ function Settings:_heroSubItems(keys)
                 return not Regions.read()[key].disabled
             end,
             callback = function(touchmenu_instance)
-                -- Rating is an interactive widget, not a text-templated
-                -- region — a line editor for it is meaningless. Tap toggles
-                -- enabled, same as hold elsewhere.
-                if key == "rating" then
-                    self:_toggleRegionEnabled(key, touchmenu_instance)
-                    return
-                end
                 self:_editHeroRegion(key, touchmenu_instance)
             end,
             hold_callback = function(touchmenu_instance)
                 self:_toggleRegionEnabled(key, touchmenu_instance)
             end,
         }
+        if key == "rating" then
+            -- Rating is an interactive widget, not a text-templated region, so
+            -- it has no line editor: tap opens its options (issue 484). The
+            -- checkbox and the long-press toggle stay, as on the text rows.
+            item.callback = nil
+            item.sub_item_table_func = function()
+                return self:_ratingRegionSubItems()
+            end
+        end
         if key == "tags" then
             -- Tags is interactive AND configurable (#99): the row opens a
             -- submenu (enable + per-category visibility + font size +
@@ -433,6 +519,87 @@ function Settings:_heroSubItems(keys)
         end
         items[#items + 1] = item
     end
+    return items
+end
+
+-- _ratingRegionSubItems() -- the "Rating (interactive)" row's options (issue
+-- 484): whose rating the row shows and on which books, and whether a tap on a
+-- star rates. Two of the rows are switches that already existed elsewhere
+-- (Hardcover > Show Hardcover ratings, Gestures > Tap the stars to rate a
+-- book), gathered here because this is where a reader looks for them; they
+-- read and write the same settings.
+function Settings:_ratingRegionSubItems()
+    local Regions  = require("lib/bookshelf_hero_regions")
+    local Gestures = require("lib/bookshelf_gestures")
+    local function refresh(touchmenu_instance)
+        if self._bw and self._bw._swapHeroRightColumnInPlace then
+            self._bw:_swapHeroRightColumnInPlace(Regions.read())
+        end
+        if touchmenu_instance and touchmenu_instance.updateItems then
+            touchmenu_instance:updateItems()
+        end
+    end
+    local function shown()
+        local v = Regions.read().rating.show
+        for _i, mode in ipairs(Regions.RATING_SHOW) do
+            if v == mode then return mode end
+        end
+        return "all"
+    end
+    local labels = {
+        all            = _("Show your stars on all books"),
+        rated_finished = _("Show your stars on rated and finished books"),
+        rated          = _("Show your stars on rated books only"),
+    }
+    local items = {
+        {
+            text = _("Show Hardcover rating when a book has one"),
+            keep_menu_open = true,
+            separator = true,
+            enabled_func = function()
+                local ok_hc, HC = pcall(require, "lib/bookshelf_hardcover")
+                return (ok_hc and HC and HC.isAvailable and HC.isAvailable()) or false
+            end,
+            checked_func = function()
+                return BookshelfSettings.isTrue("hardcover_hero_rating")
+            end,
+            callback = function(touchmenu_instance)
+                BookshelfSettings.save("hardcover_hero_rating",
+                    not BookshelfSettings.isTrue("hardcover_hero_rating"))
+                if touchmenu_instance and touchmenu_instance.updateItems then
+                    touchmenu_instance:updateItems()
+                end
+                self:_markDirty()
+            end,
+        },
+    }
+    for i, mode in ipairs(Regions.RATING_SHOW) do
+        items[#items + 1] = {
+            text = labels[mode],
+            radio = true,
+            keep_menu_open = true,
+            separator = (i == #Regions.RATING_SHOW) or nil,
+            checked_func = function() return shown() == mode end,
+            callback = function(touchmenu_instance)
+                local snap = Regions.snapshot("rating") or {}
+                -- "all" is the default: store nothing for it.
+                snap.show = (mode ~= "all") and mode or nil
+                Regions.write("rating", snap)
+                refresh(touchmenu_instance)
+            end,
+        }
+    end
+    items[#items + 1] = {
+        text = _("Tap a star to rate"),
+        keep_menu_open = true,
+        checked_func = function() return Gestures.on("rate") end,
+        callback = function(touchmenu_instance)
+            Gestures.set("rate", not Gestures.on("rate"))
+            if touchmenu_instance and touchmenu_instance.updateItems then
+                touchmenu_instance:updateItems()
+            end
+        end,
+    }
     return items
 end
 
@@ -528,13 +695,13 @@ function Settings:_tagsRegionSubItems()
         {
             text_func = function()
                 local a = Regions.read().tags.alignment or "left"
-                local labels = { left = _("Left"), center = _("Centre"), right = _("Right") }
+                local labels = { left = _("Left"), center = _("Center"), right = _("Right") }
                 return _("Alignment") .. ": " .. (labels[a] or labels.left)
             end,
             keep_menu_open = true,
             sub_item_table = {
                 alignmentRow("left",   _("Left")),
-                alignmentRow("center", _("Centre")),
+                alignmentRow("center", _("Center")),
                 alignmentRow("right",  _("Right")),
             },
         },
@@ -554,7 +721,7 @@ function Settings:_tagsRegionSubItems()
                 local cur = tonumber(Regions.read().tags.max_rows) or 2
                 UIManager_:show(SpinWidget:new{
                     title_text = _("Maximum tag rows"),
-                    info_text  = _("How many rows of tag pills the hero shows before the rest collapse into a tappable +N button."),
+                    info_text  = _("How many rows of tag pills the top panel shows before the rest collapse into a tappable +N button."),
                     value      = cur,
                     value_min  = 1,
                     value_max  = 5,
@@ -587,8 +754,14 @@ function Settings:_toggleRegionEnabled(key, touchmenu_instance)
     local snap = Regions.snapshot(key) or {}
     snap.disabled = not now_disabled  -- explicit true / false
     Regions.write(key, snap)
-    if self._bw and self._bw._swapHeroRightColumnInPlace then
-        self._bw:_swapHeroRightColumnInPlace(Regions.read())
+    local bw = self._bw
+    if key == "status" and bw and bw._statusOnStrip and bw:_statusOnStrip() and bw._rebuild then
+        -- The strip shows or drops the line, and the layout makes or gives
+        -- back its room: a rebuild (see BookshelfWidget:_statusOnStrip).
+        bw:_rebuild()
+        UIManager:setDirty(bw, "ui")
+    elseif bw and bw._swapHeroRightColumnInPlace then
+        bw:_swapHeroRightColumnInPlace(Regions.read())
     end
     if touchmenu_instance and touchmenu_instance.updateItems then
         touchmenu_instance:updateItems()
@@ -599,6 +772,159 @@ end
 -- Progress indicators menu
 -- ---------------------------------------------------------------------------
 
+-- Page count on covers. The count's source is a separate question from the
+-- Extract page counts dialog's (which sources a scan COLLECTS): a book can
+-- have both a printed count and one at the reader's own layout, and this says
+-- which a badge shows. Worded as that dialog words its sources.
+--   progress_page_count_enabled  true = shown (off by default)
+--   progress_page_count_bare     true = "220", not "220 p" (issue 499)
+--   progress_page_count_source   nil = reading settings, "printed" = printed first
+--   progress_page_count_percent  nil = pages, "only" = percent read, "both"
+local function _pageBadgeMode()
+    if BookshelfSettings.read("progress_page_count_enabled") ~= true then return "off" end
+    local p = BookshelfSettings.read("progress_page_count_percent")
+    if p == "only" or p == "both" then return p end
+    return "pages"
+end
+
+function Settings._pageCountSummary()
+    local mode = _pageBadgeMode()
+    if mode == "off" then return _("Off") end
+    if mode == "only" then return _("Percent read") end
+    if mode == "both" then return _("Percent read and pages") end
+    return _("Pages")
+end
+
+function Settings:_pageCountSubItems(markDirty)
+    -- The pages part is shown: Number only and the Count rows apply.
+    local function pagesShown() local m = _pageBadgeMode(); return m == "pages" or m == "both" end
+    local function show(mode, label, help)
+        return {
+            text = label, help_text = help, radio = true, keep_menu_open = true,
+            checked_func = function() return _pageBadgeMode() == mode end,
+            callback = function(touchmenu_instance)
+                BookshelfSettings.save("progress_page_count_enabled", mode ~= "off")
+                if mode ~= "off" then
+                    BookshelfSettings.save("progress_page_count_percent",
+                        (mode == "only" or mode == "both") and mode or nil)
+                end
+                markDirty()
+                if touchmenu_instance and touchmenu_instance.updateItems then
+                    touchmenu_instance:updateItems()
+                end
+            end,
+        }
+    end
+    local function flip(key)
+        return function(touchmenu_instance)
+            BookshelfSettings.save(key, not (BookshelfSettings.read(key) == true))
+            markDirty()
+            if touchmenu_instance and touchmenu_instance.updateItems then
+                touchmenu_instance:updateItems()
+            end
+        end
+    end
+    local function source(value)
+        return {
+            text = value == "printed" and _("Count: printed pages first")
+                or _("Count: your reading settings"),
+            help_text = value == "printed"
+                and _("Publisher page numbers, Hardcover editions, the Calibre page column or a count in the file name, where a book has one. Otherwise the count at your reading settings.")
+                or _("The pages you turn at your font and margins: KOReader's count once a book has been opened, and before that whatever Extract page counts found."),
+            radio = true,
+            enabled_func = pagesShown,
+            keep_menu_open = true,
+            checked_func = function()
+                local v = BookshelfSettings.read("progress_page_count_source")
+                return (v == "printed") == (value == "printed")
+            end,
+            callback = function(touchmenu_instance)
+                BookshelfSettings.save("progress_page_count_source", value)
+                markDirty()
+                if touchmenu_instance and touchmenu_instance.updateItems then
+                    touchmenu_instance:updateItems()
+                end
+            end,
+        }
+    end
+    local plugin = self._plugin
+    return {
+        show("off", _("Off")),
+        show("pages", _("Pages")),
+        show("only", _("Percent read"),
+            _("How far through you are, for books you are reading or have on hold. Other books show no badge.")),
+        (function()
+            local row = show("both", _("Percent read and pages"),
+                _("Both, for books you are reading or have on hold; the pages alone for the rest."))
+            row.separator = true
+            return row
+        end)(),
+        {
+            text = _("Number only"),
+            help_text = _("Show \"220\" rather than \"220 p\"."),
+            checked_func = function() return BookshelfSettings.read("progress_page_count_bare") == true end,
+            enabled_func = pagesShown,
+            keep_menu_open = true,
+            callback = flip("progress_page_count_bare"),
+            separator = true,
+        },
+        source(nil),
+        source("printed"),
+        {
+            text = _("Extract page counts\xE2\x80\xA6"),
+            help_text = _("Find page counts for books that do not have one yet."),
+            separator = true,
+            callback = function(touchmenu_instance)
+                if touchmenu_instance then UIManager:close(touchmenu_instance) end
+                UIManager:nextTick(function()
+                    require("lib/bookshelf_page_count_dialog").show(
+                        function(opts) plugin:scanPageCounts(opts) end,
+                        function() markDirty() end)
+                end)
+            end,
+        },
+    }
+end
+
+-- Issue 597: every cover mark has a switch for covers and one for spine
+-- shelves (lib/bookshelf_cover_marks). These are the two rows that head each
+-- mark's submenu. `enabled` greys them: a function for both, or a table
+-- { covers = fn, spines = fn } for one each (a style set to None has nothing
+-- to switch).
+function Settings._markSurfaceRows(mark, markDirty, enabled)
+    local function row(surface, label, separator)
+        local enabled_func = enabled
+        if type(enabled) == "table" then enabled_func = enabled[surface] end
+        return {
+            text = label,
+            checked_func = function() return Marks.shown(mark, surface) end,
+            enabled_func = enabled_func,
+            keep_menu_open = true,
+            separator = separator,
+            callback = function(touchmenu_instance)
+                Marks.set(mark, surface, not Marks.shown(mark, surface))
+                markDirty()
+                if touchmenu_instance and touchmenu_instance.updateItems then
+                    touchmenu_instance:updateItems()
+                end
+            end,
+        }
+    end
+    return {
+        row("covers", _("Show on covers")),
+        row("spines", _("Show on spine shelves"), true),
+    }
+end
+
+-- Where a mark shows, for its parent row.
+function Settings._markWhereLabel(mark)
+    local where = Marks.where(mark)
+    if where == "both" then return _("Covers and spine shelves") end
+    if where == "covers" then return _("Covers only") end
+    if where == "spines" then return _("Spine shelves only") end
+    return _("Off")
+end
+
 function Settings:_coverDisplaySubItems()
     local function markDirty()
         if self._bw and self._bw._rebuild then
@@ -606,31 +932,26 @@ function Settings:_coverDisplaySubItems()
             UIManager:setDirty(self._bw, "ui")
         end
     end
-
-    -- Three independent toggles (defaults all ON when unset). Inline the
-    -- builder so each row reads/writes its own setting key without
-    -- repetition.
-    -- default_off: when true, treats nil as false. Used for opt-in
-    -- toggles like Show page count where defaulting ON would be
-    -- intrusive for users upgrading from a prior version.
-    local function toggleRow(setting_key, label, separator, default_off)
-        local default_value = not default_off  -- true unless explicitly off
+    local function surfaceRows(mark, enabled)
+        return Settings._markSurfaceRows(mark, markDirty, enabled)
+    end
+    -- The switches, then a mark's own choices under them.
+    local function withSurfaceRows(mark, enabled, rows)
+        local out = surfaceRows(mark, enabled)
+        for _i = 1, #rows do out[#out + 1] = rows[_i] end
+        return out
+    end
+    -- A mark with nothing to choose but where it shows.
+    local function surfaceOnlyRow(mark, label, separator)
         return {
-            text = label,
-            checked_func = function()
-                local v = BookshelfSettings.read(setting_key)
-                if v == nil then return default_value end
-                return v == true
-            end,
-            callback = function()
-                local v = BookshelfSettings.read(setting_key)
-                if v == nil then v = default_value end
-                BookshelfSettings.save(setting_key, not v)
-                markDirty()
+            text_func = function()
+                return label .. ": " .. Settings._markWhereLabel(mark)
             end,
             separator = separator,
+            sub_item_table_func = function() return surfaceRows(mark) end,
         }
     end
+
     -- Unified label mode: one setting drives the strip under covers on EVERY
     -- shelf surface (regular grid and expanded shelf). Replaces the 3.x pair
     -- of an expanded-only mode plus a grid on/off checkbox; the stored key
@@ -640,12 +961,44 @@ function Settings:_coverDisplaySubItems()
         title  = _("Title"),
         author = _("Author"),
         series = _("Series"),
+        custom = _("Custom"),
         none   = _("None"),
     }
     local function readLabelMode()
         local v = BookshelfSettings.read("expanded_shelf_label")
-        if v == "author" or v == "series" or v == "none" then return v end
+        if v == "author" or v == "series" or v == "custom" or v == "none" then return v end
         return "title"
+    end
+    -- Custom: the reader's own token template (lib/bookshelf_cover_label.lua).
+    -- A row of the same radio group, but choosing it opens the editor rather
+    -- than saving: Save in the editor is what makes Custom the mode, Cancel
+    -- leaves the previous choice alone. Once it IS the mode the row shows what
+    -- the template says for the preview book, like the hero and list line
+    -- rows, and tapping it again reopens the editor.
+    local function customLabelRow()
+        return {
+            text_func = function()
+                if readLabelMode() ~= "custom" then return _("Custom\xE2\x80\xA6") end
+                local CoverLabel = require("lib/bookshelf_cover_label")
+                local book = self:_previewContext()
+                local ok, preview = pcall(CoverLabel.render, CoverLabel.line(),
+                    book and require("lib/bookshelf_token_record").wrap(book) or nil)
+                if not ok or type(preview) ~= "string" or preview == "" then
+                    return label_labels.custom
+                end
+                if #preview > 36 then
+                    preview = CoverLabel.utf8Cut(preview, 35) .. "\xE2\x80\xA6"
+                end
+                return label_labels.custom .. ": " .. preview
+            end,
+            checked_func   = function() return readLabelMode() == "custom" end,
+            radio          = true,
+            keep_menu_open = true,
+            callback       = function(touchmenu_instance)
+                require("lib/bookshelf_cover_label_editor").show(
+                    self._bw, self, touchmenu_instance)
+            end,
+        }
     end
     local function labelModeRow(mode)
         return {
@@ -666,19 +1019,45 @@ function Settings:_coverDisplaySubItems()
         -- ── layout: what a cover row is made of ──
         {
             text_func = function()
-                return _("Show text below covers") .. ": " .. label_labels[readLabelMode()]
+                return _("Cover captions") .. ": " .. label_labels[readLabelMode()]
             end,
             help_text = _("A line of text under each cover, on the regular"
-                .. " shelf and the expanded shelf alike. Choose what it shows,"
-                .. " or None to let covers use the full row. Text size follows"
-                .. " the Cover labels setting under Text size."),
+                .. " shelf and full screen shelves alike. Choose what it shows,"
+                .. " or None to let covers use the full row. A shelf can choose"
+                .. " its own: long-press it, then View mode. Text size follows the Cover"
+                .. " captions setting under Text size."),
             sub_item_table_func = function()
                 return {
                     labelModeRow("title"),
                     labelModeRow("author"),
                     labelModeRow("series"),
+                    customLabelRow(),
                     labelModeRow("none"),
                 }
+            end,
+        },
+        -- Author below series (issue 486): a series stack's author on the
+        -- line below its tile, apart from the books' text ("title under
+        -- covers and author under series groups"). Off by default, which is
+        -- every shelf before it. A switch, not 5.4's None / Author / Custom:
+        -- a series stack is the only group with anything to print there
+        -- (lib/bookshelf_cover_label, maintainer 2026-10-10).
+        {
+            text = _("Show author below series"),
+            help_text = _("The author's name under each series stack. Folder"
+                .. " title styles that print the series name below the tile keep"
+                .. " that line for the name."),
+            checked_func = function()
+                return require("lib/bookshelf_cover_label").groupMode() == "author"
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                local CL = require("lib/bookshelf_cover_label")
+                CL.saveGroupMode(CL.groupMode() ~= "author")
+                markDirty()
+                if touchmenu_instance and touchmenu_instance.updateItems then
+                    touchmenu_instance:updateItems()
+                end
             end,
         },
         {
@@ -686,7 +1065,7 @@ function Settings:_coverDisplaySubItems()
             help_text = _("Show each cover at its real shape instead of a "
                 .. "uniform book rectangle. Covers keep the same width but "
                 .. "vary in height: on the shelf they sit along the bottom "
-                .. "shelf line, and in the hero area they align to the top. "
+                .. "shelf line, and in the top panel they align to the top. "
                 .. "Wide or square covers stop being cropped or stretched. "
                 .. "Off by default (uniform grid)."),
             checked_func = function()
@@ -696,6 +1075,89 @@ function Settings:_coverDisplaySubItems()
             callback = function()
                 BookshelfSettings.save("true_cover_aspect",
                     not BookshelfSettings.isTrue("true_cover_aspect"))
+                BookshelfSettings.flush()
+                markDirty()
+            end,
+        },
+        -- Issue #330: how tall a cover may get before it is trimmed. Presets
+        -- rather than a free number, which is what the reporter asked for -- the
+        -- useful range is narrow and the arithmetic behind it (how many rows
+        -- still fit) is not something to hand a reader a spinner for.
+        --
+        -- Enabled only alongside True cover aspect ratio: with uniform covers
+        -- every one is 1.5 by definition and a cap has nothing to act on.
+        (function()
+            local CAPS = { 1.4, 1.5, 1.55, 1.65, 1.8 }
+            local function capRow(v)
+                return {
+                    text_func = function()
+                        local label = string.format("%.2f", v):gsub("0$", "")
+                        if v == 1.55 then label = label .. " " .. _("(default)") end
+                        return label
+                    end,
+                    checked_func = function()
+                        local SpineWidget = require("lib/bookshelf_spine_widget")
+                        return math.abs(SpineWidget.coverAspectCap() - v) < 0.001
+                    end,
+                    radio = true,
+                    keep_menu_open = true,
+                    callback = function()
+                        BookshelfSettings.save("cover_aspect_cap", v)
+                        BookshelfSettings.flush()
+                        markDirty()
+                    end,
+                }
+            end
+            local rows = {}
+            for _i = 1, #CAPS do rows[#rows + 1] = capRow(CAPS[_i]) end
+            return {
+                text_func = function()
+                    local SpineWidget = require("lib/bookshelf_spine_widget")
+                    return _("Tallest cover shape") .. ": "
+                        .. (string.format("%.2f", SpineWidget.coverAspectCap()):gsub("0$", ""))
+                end,
+                help_text = _("How tall a cover may be, relative to its width,"
+                    .. " before the extra height is trimmed. Taller values show"
+                    .. " more of an unusually tall cover; they also make every"
+                    .. " row taller, so fewer rows fit on the shelf. Only"
+                    .. " applies with True cover aspect ratio on."),
+                enabled_func = function()
+                    return BookshelfSettings.isTrue("true_cover_aspect")
+                end,
+                keep_menu_open = true,
+                sub_item_table = rows,
+            }
+        end)(),
+        {
+            text = _("Square cover corners"),
+            help_text = _("Draw covers with square corners instead of the "
+                .. "rounded card shape. Independent of the drop shadow, so a "
+                .. "flatter look can keep the shadow or drop it separately. "
+                .. "Off by default (rounded)."),
+            checked_func = function()
+                return BookshelfSettings.isTrue("cover_square_corners")
+            end,
+            keep_menu_open = true,
+            callback = function()
+                BookshelfSettings.save("cover_square_corners",
+                    not BookshelfSettings.isTrue("cover_square_corners"))
+                BookshelfSettings.flush()
+                markDirty()
+            end,
+        },
+        {
+            text = _("No cover drop shadow"),
+            help_text = _("Draw covers flat against the page instead of "
+                .. "raised off it. The pixels the shadow reserved go back to "
+                .. "the cover, so covers get slightly larger. Off by default "
+                .. "(shadow shown)."),
+            checked_func = function()
+                return BookshelfSettings.isTrue("cover_no_shadow")
+            end,
+            keep_menu_open = true,
+            callback = function()
+                BookshelfSettings.save("cover_no_shadow",
+                    not BookshelfSettings.isTrue("cover_no_shadow"))
                 BookshelfSettings.flush()
                 markDirty()
             end,
@@ -718,22 +1180,28 @@ function Settings:_coverDisplaySubItems()
                 return _("Default folder style: ") .. SD.labelFor(SD.defaultMode())
             end,
             help_text = _("How folders and stacks are drawn on any shelf that "
-                .. "has not chosen its own. Long-press a chip to override it "
-                .. "for that shelf."),
+                .. "has not chosen its own. Long-press a shelf to override "
+                .. "it there."),
             sub_item_table_func = function()
                 return Settings:_groupDisplaySubItems()
             end,
             separator = true,
         },
         -- ── reading progress on covers ──
-        toggleRow("progress_bar_enabled",
-                  _("Show progress bars"), false),
-        toggleRow("progress_bookmark_enabled",
-                  _("Show reading bookmarks"), false),
-        -- Page count: defaults off so existing users aren't surprised
-        -- by an extra element appearing on every cover after upgrade.
-        toggleRow("progress_page_count_enabled",
-                  _("Show page count"), true, true),
+        surfaceOnlyRow("progress_bar", _("Progress bars")),
+        surfaceOnlyRow("bookmark", _("Reading bookmarks")),
+        -- Page count on covers: one row opening its own menu (it was two
+        -- rows, which the long menu split across its pages).
+        {
+            text_func = function()
+                return _("Page badge") .. ": " .. Settings._pageCountSummary()
+            end,
+            sub_item_table_func = function()
+                return withSurfaceRows("page_badge", function()
+                    return BookshelfSettings.read("progress_page_count_enabled") == true
+                end, self:_pageCountSubItems(markDirty))
+            end,
+        },
         -- ── reading-status treatments ──
         -- Completed book badge: three-state. "bookmark" (default;
         -- pre-v2.1 dangling outlined check), "tickbox" (v2.1 square
@@ -780,18 +1248,19 @@ function Settings:_coverDisplaySubItems()
                     return _("Completed book badge") .. ": " .. labels[readMode()]
                 end,
                 sub_item_table_func = function()
-                    return {
+                    return withSurfaceRows("done_badge",
+                        function() return readMode() ~= "none" end, {
                         optionRow("none",     labels.none),
                         optionRow("bookmark", labels.bookmark),
                         optionRow("tickbox",  labels.tickbox),
-                    }
+                    })
                 end,
             }
         end)(),
         -- Fade finished books like the on-hold faded cover (#138). Opt-in
         -- (default off) and independent of the badge style above, mirroring
         -- the #121 split of badge vs fade for on-hold books.
-        toggleRow("finished_fade_enabled", _("Fade finished books"), false, true),
+        surfaceOnlyRow("finished_fade", _("Fade finished books")),
         -- On-hold display: four-state. "both" (default; pause badge +
         -- faded cover), "pause" (badge only), "fade" (faded cover only),
         -- "none". Replaces the old Show on-hold badge boolean, which
@@ -845,18 +1314,19 @@ function Settings:_coverDisplaySubItems()
                     return _("On-hold display") .. ": " .. parent_labels[readMode()]
                 end,
                 sub_item_table_func = function()
-                    return {
+                    return withSurfaceRows("on_hold",
+                        function() return readMode() ~= "none" end, {
                         optionRow("none",  labels.none),
                         optionRow("pause", labels.pause),
                         optionRow("fade",  labels.fade),
                         optionRow("both",  labels.both),
-                    }
+                    })
                 end,
                 separator = true,  -- end the reading-status band
             }
         end)(),
         -- ── decorations ──
-        -- Show series #: three-state. "always" (default), "in_series"
+        -- Show series #: three-state. "always" (unset; fresh installs get "in_series"), "in_series"
         -- (only inside a single-series view), or "never". Legacy boolean
         -- values are still honoured: true reads as "always", false as
         -- "never", so existing user settings keep working without a
@@ -898,11 +1368,15 @@ function Settings:_coverDisplaySubItems()
                 end,
                 separator = true,
                 sub_item_table_func = function()
-                    return {
+                    -- The choices below are about covers. A spine's foot
+                    -- carries the number whatever they say, so its switch
+                    -- stays live under Never.
+                    return withSurfaceRows("series_num",
+                        { covers = function() return readMode() ~= "never" end }, {
                         optionRow("always",    labels.always),
                         optionRow("in_series", labels.in_series),
                         optionRow("never",     labels.never),
-                    }
+                    })
                 end,
             }
         end)(),
@@ -911,14 +1385,14 @@ function Settings:_coverDisplaySubItems()
         -- collection. Defaults ON: favouriting a book should mark it without
         -- a second opt-in (render gate uses nilOrTrue to match). Users who
         -- explicitly turn it off keep it off.
-        toggleRow("show_fav_badge",
-                  _("Show favorites icon"), false, false),
-        -- Favourite icon glyph: heart (default; reads distinctly from the
-        -- rating stars) or star. The chosen icon also selects which colour
-        -- the Colors -> Favourite entry edits.
+        -- Where it shows: the two switches that head the row below.
+        -- The cover's corner badge: a favourite's heart (default; reads
+        -- distinctly from the rating stars) or star, or the book's star
+        -- rating on every rated book (issue 538). The choice also selects
+        -- which colour the Colors -> Favourite entry edits.
         (function()
             local function readIcon()
-                return require("lib/bookshelf_cover_progress").favoriteIcon()
+                return require("lib/bookshelf_cover_progress").badgeMode()
             end
             local function setIcon(icon, touchmenu_instance)
                 BookshelfSettings.save("fav_icon", icon)
@@ -927,7 +1401,8 @@ function Settings:_coverDisplaySubItems()
                     touchmenu_instance:updateItems()
                 end
             end
-            local labels = { heart = _("Heart"), star = _("Star") }
+            local labels = { heart = _("Heart (favorite)"), star = _("Star (favorite)"),
+                             rating = _("Stars (rating)") }
             local function optionRow(icon, label)
                 return {
                     text           = label,
@@ -941,13 +1416,14 @@ function Settings:_coverDisplaySubItems()
             end
             return {
                 text_func = function()
-                    return _("Favourite icon") .. ": " .. labels[readIcon()]
+                    return T(_("Favorite icon or star rating: %1"), labels[readIcon()])
                 end,
                 sub_item_table_func = function()
-                    return {
-                        optionRow("heart", labels.heart),
-                        optionRow("star",  labels.star),
-                    }
+                    return withSurfaceRows("favorite", nil, {
+                        optionRow("heart",  labels.heart),
+                        optionRow("star",   labels.star),
+                        optionRow("rating", labels.rating),
+                    })
                 end,
                 separator = true,  -- end the decorations band
             }
@@ -1150,7 +1626,7 @@ function Settings:_listViewSubItems()
             enabled = false,
         },
         {
-            text = _("long-press a chip, then open Shelf style."),
+            text = _("long-press a shelf, then open View mode."),
             enabled = false,
             separator = true,
         },
@@ -1204,11 +1680,14 @@ end
 -- screen: adding or deleting a preset changes the SET of rows, and
 -- TouchMenu:updateItems only re-renders the rows it already has. The live
 -- table's identity has to be preserved -- TouchMenu holds the reference, so
--- replacing it leaves the menu rendering the old array.
+-- replacing it leaves the menu rendering the old array. A MenuHost (the
+-- start menu's route) has no item_table: its shim hands over the open
+-- level's rows (liveItems), mapped again on updateItems.
 function Settings:_reopenSubMenu(touchmenu_instance, build)
     if not touchmenu_instance then return end
-    if touchmenu_instance.item_table then
-        local live = touchmenu_instance.item_table
+    local live = touchmenu_instance.item_table
+        or (touchmenu_instance.liveItems and touchmenu_instance.liveItems())
+    if live then
         for i = #live, 1, -1 do live[i] = nil end
         for i, row in ipairs(build()) do live[i] = row end
     end
@@ -1241,7 +1720,10 @@ function Settings:_listLineRow(index, markDirty)
             -- identical code.
             local preview = Tokens.menuPreview(line.template, book, state)
             if preview == "" then return label end
-            if #preview > 36 then preview = preview:sub(1, 35) .. "\xE2\x80\xA6" end
+            if #preview > 36 then
+                local CoverLabel = require("lib/bookshelf_cover_label")
+                preview = CoverLabel.utf8Cut(preview, 35) .. "\xE2\x80\xA6"
+            end
             return label .. ": " .. preview
         end,
         callback = function(touchmenu_instance)
@@ -1298,6 +1780,7 @@ function Settings:_listLineActions(index, markDirty, touchmenu_instance)
             },
         },
     }
+    require("lib/bookshelf_gesture_zones").passSwipesOn(dialog)
     UIManager:show(dialog)
 end
 
@@ -1349,12 +1832,1133 @@ function Settings:_groupDisplaySubItems()
     return rows
 end
 
--- Colors sub-menu: progress-bar Read / Unread colors today;
--- folder color, cover badge color, progress bookmark color all
--- expected to land here as they ship. Greyscale devices get a
--- nudge dialog (% black); color devices get the palette picker.
+-- _wallpaperRow(): "Wallpaper: Macabre pack", a submenu of the wallpaper
+-- rows (_wallpaperMenu), so the Theme menu fits one page (maintainer,
+-- 2026-10-09). Named for the picture, as its first row is; the help is that
+-- row's (where the pictures come from). Built again each time it opens.
+function Settings:_wallpaperRow()
+    local picture = self:_wallpaperMenu()[1]
+    return {
+        -- The icon a Theme library card shows for a wallpaper.
+        text_func           = function()
+            return MenuIcons.label(MenuIcons.WALLPAPER, picture.text_func())
+        end,
+        help_text_func      = picture.help_text_func,
+        sub_item_table_func = function() return self:_wallpaperMenu() end,
+    }
+end
+
+-- _wallpaperMenu() - the wallpaper rows of the theme on screen: the picture,
+-- the full screen picture, inverting it when dark, the colour behind it,
+-- then the panels over it (_panelRows). The Wallpaper submenu
+-- (_wallpaperRow); each reads and writes through the theme edit seam
+-- (TP.partRead, partSave, partDelete).
+function Settings:_wallpaperMenu()
+    local Wallpaper = require("lib/bookshelf_wallpaper")
+    -- The name a wallpaper row shows, or the fallback when there is none.
+    --
+    -- A STORED NAME THAT NO LONGER RESOLVES COUNTS AS NONE. The picture is
+    -- gone either way -- the file was deleted, or the folder it came from
+    -- stopped being read, which is what happened to the screensaver folders --
+    -- and naming a file that is not being painted sends the reader looking for
+    -- a rendering bug. Wallpaper.pathFor is the same resolver the paint uses,
+    -- so the row and the screen agree by construction.
+    local TP = require("lib/bookshelf_theme_pack")
+    local function wallpaperLabel(setting, fallback)
+        local TP = require("lib/bookshelf_theme_pack")
+        -- A picture an edit to a theme names that has gone says so: it is
+        -- a reference made there, which the reader may want to put back
+        -- (spec, 2026-10-08).
+        local function gone(label)
+            if TP.partEdited(setting) then return T(_("%1 (missing)"), label) end
+            return fallback
+        end
+        local name = TP.partRead(setting)
+        -- Full screen has three states: unset is Same as wallpaper (the
+        -- fallback), false is None. Reading false as unset showed None as
+        -- "Same", and the full screen shelves stayed bare.
+        if name == false and setting == Wallpaper.FULL_SETTING then return _("None") end
+        if type(name) ~= "string" or name == "" then return fallback end
+        -- A pack's picture is named by its pack.
+        if TP.isPackName(name) then
+            local pack = name:match("^theme%-pack\1([^\1]+)") or "?"
+            if TP.variantName(name, false, false) then
+                return T(_("%1 pack"), pack)
+            end
+            return gone(T(_("%1 pack"), pack))
+        end
+        if not Wallpaper.pathFor(name) then return gone(name:match("^(.+)%.[^%.]+$") or name) end
+        return name:match("^(.+)%.[^%.]+$") or name
+    end
+    -- The picture rows open the wallpaper picker (large previews, the packs'
+    -- pictures beside the reader's own).
+    local function openPicker(key)
+        return function(touchmenu_instance)
+            local restore = self:_hidePickerMenu(touchmenu_instance)
+            require("lib/bookshelf_wallpaper_browser").show(key, function()
+                if self._bw and self._bw._rebuild then
+                    self._bw:_rebuild()
+                    UIManager:setDirty(self._bw, "ui")
+                end
+            end, restore)
+        end
+    end
+
+    local items = {
+        {
+            text_func = function()
+                return T(_("Wallpaper: %1"), wallpaperLabel(Wallpaper.SETTING, _("None")))
+            end,
+            -- Where the pictures come from: the picker itself shows only
+            -- pictures (and says so when there are none).
+            help_text_func = function()
+                local dir, user = Wallpaper.dir and Wallpaper.dir() or "?", Wallpaper.userDir and Wallpaper.userDir()
+                if user then return T(_("Images are loaded from %1 and %2"), dir, user) end
+                return T(_("Images are loaded from %1"), dir)
+            end,
+            keep_menu_open = true,
+            callback = openPicker(Wallpaper.SETTING),
+        },
+        {
+            text_func = function()
+                return T(_("Full screen wallpaper: %1"),
+                         wallpaperLabel(Wallpaper.FULL_SETTING, _("Same as wallpaper")))
+            end,
+            help_text = _("A different picture for full screen shelves. That "
+                .. "view is wall-to-wall covers and spines, where a backdrop "
+                .. "that reads well behind the top panel is often too busy."),
+            keep_menu_open = true,
+            callback = openPicker(Wallpaper.FULL_SETTING),
+        },
+        {
+            text = _("Invert wallpaper when dark"),
+            help_text = _("Show the wallpaper as its negative when the shelf "
+                .. "is dark, so a light picture turns dark. Off, the picture "
+                .. "looks the same dark as light. A theme's own dark "
+                .. "wallpaper is always shown as drawn."),
+            checked_func = function() return Wallpaper.invertsAtNight() end,
+            keep_menu_open = true,
+            callback = function()
+                TP.partSave(Wallpaper.INVERT_NIGHT_SETTING, (not Wallpaper.invertsAtNight()) or nil)
+                BookshelfSettings.flush()
+                -- The cache key carries the pre-invert, so the next paint
+                -- decodes the picture the new way round.
+                if self._bw and self._bw._rebuild then
+                    self._bw:_rebuild()
+                    UIManager:setDirty(self._bw, "ui")
+                end
+            end,
+        },
+        {
+            -- The page ground. Useful on its own, with no wallpaper at all --
+            -- and it is what shows through any region the picture is kept out
+            -- of. Shares the colours menu's picker, day/night slot included.
+            text_func = function()
+                return T(_("Color behind wallpaper: %1"),
+                         self:_colorValueLabel(Wallpaper.BG_SETTING, 0))
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                self:_shelfSlot()
+                self:_pickColor(Wallpaper.BG_SETTING, "wallpaper_bg", 0,
+                    _("Color behind wallpaper"), touchmenu_instance)
+            end,
+            hold_callback = function(touchmenu_instance)
+                local CoverProgress = require("lib/bookshelf_cover_progress")
+                self:_shelfSlot()
+                TP.partDelete(Wallpaper.BG_SETTING .. CoverProgress.editSuffix())
+                self:_markDirty()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+        },
+    }
+    -- Then the panels over the picture, set apart: part of the theme too
+    -- (2026-10-09), and here because they only matter over a wallpaper.
+    items[#items].separator = true
+    for _i, row in ipairs(self:_panelRows()) do items[#items + 1] = row end
+    -- Last, under its own rule: the rows here that are NOT part of the
+    -- theme, the same for every theme (README says so): the picture's
+    -- contrast and brightness (also in Settings > Image contrast), and a
+    -- folder of the reader's own to take pictures from. In Settings the
+    -- folder pushed Library & search onto a second menu page. Ten rows:
+    -- KOReader's menu page is full.
+    items[#items].separator = true
+    for _i, row in ipairs(self:_wallpaperAdjustRows()) do items[#items + 1] = row end
+    items[#items + 1] = self:_wallpaperFolderRow()
+    return items
+end
+
+-- _imageContrastRow(which) -> a row of Settings > Image contrast: "boost",
+-- "wp_contrast" or "wp_brightness", each a slider page (-100..100 for the
+-- wallpaper's, 0..100 for the boost: it never reduces).
+function Settings:_imageContrastRow(which)
+    local IC = require("lib/bookshelf_image_contrast")
+    local spec = ({
+        boost = { _("Covers and ornaments contrast boost"), IC.BOOST_KEY, 0, IC.flushForeground },
+        wp_contrast = { _("Wallpaper contrast"), IC.WP_CONTRAST_KEY, -100 },
+        wp_brightness = { _("Wallpaper brightness"), IC.WP_BRIGHTNESS_KEY, -100 },
+    })[which]
+    local label, key, lo, preview = spec[1], spec[2], spec[3], spec[4]
+    return {
+        text_func = function()
+            return T(_("%1: %2%"), label, BookshelfSettings.read(key, 0))
+        end,
+        keep_menu_open = true,
+        callback = function(touchmenu_instance)
+            self:_nudgePage(touchmenu_instance, {
+                key = key, default = 0, min = lo, max = 100,
+                fine = 5, big = 20, unit = "%", title = label,
+                preview = preview,
+            })
+        end,
+    }
+end
+
+-- _wallpaperAdjustRows(): the wallpaper's contrast and brightness, in both
+-- Settings > Image contrast and Theme > Wallpaper (maintainer). A device
+-- preference, like the extra folder, not part of a look.
+function Settings:_wallpaperAdjustRows()
+    return { self:_imageContrastRow("wp_contrast"), self:_imageContrastRow("wp_brightness") }
+end
+
+-- _wallpaperFolderRow(): issue 419, pictures kept in a folder of the
+-- reader's own. A device preference, not part of a look.
+function Settings:_wallpaperFolderRow()
+    local Wallpaper = require("lib/bookshelf_wallpaper")
+    return {
+        text_func = function()
+            local d = Wallpaper.userDir()
+            local short = d and (d:match("([^/]+/[^/]+)$") or d)
+            return T(_("Extra wallpaper folder: %1"), short or _("None"))
+        end,
+        help_text = T(_("A folder of your own to take wallpapers from, "
+            .. "listed along with the ones in %1. Useful when you already "
+            .. "keep pictures somewhere else. Nothing in it is changed. "
+            .. "Long-press to stop using it."), Wallpaper.dir() or "?"),
+        keep_menu_open = true,
+        callback = function(touchmenu_instance)
+            local PathChooser = require("ui/widget/pathchooser")
+            UIManager:show(PathChooser:new{
+                title            = _("Choose wallpaper folder"),
+                path             = Wallpaper.userDir()
+                                   or require("lib/bookshelf_home_dir").get() or "/",
+                select_directory = true,
+                select_file      = false,
+                show_files       = false,
+                onConfirm        = function(folder)
+                    Wallpaper.setUserDir(folder)
+                    if touchmenu_instance then touchmenu_instance:updateItems() end
+                end,
+            })
+        end,
+        hold_callback = function(touchmenu_instance)
+            Wallpaper.setUserDir(nil)
+            self:_markDirty()
+            if touchmenu_instance then touchmenu_instance:updateItems() end
+        end,
+    }
+end
+
+-- _panelRows(): the panels over the picture, part of the theme on screen
+-- (2026-10-09; a pack's theme.json may set them): how hard they are shaded,
+-- the picture blurred behind them, and Covers shelves on one panel. The end
+-- of the Wallpaper submenu (_wallpaperMenu): they only matter over a
+-- picture. Every one reads and writes through the seam (TP.partRead,
+-- partSave); on a pack's shelf a change is an edit to that pack.
+function Settings:_panelRows()
+    local Wallpaper = require("lib/bookshelf_wallpaper")
+    local TP = require("lib/bookshelf_theme_pack")
+    local function toggle(key)
+        return function(touchmenu_instance)
+            TP.partSave(key, (TP.partRead(key) ~= true) or nil)
+            BookshelfSettings.flush()
+            self:_markDirty()
+            if touchmenu_instance then touchmenu_instance:updateItems() end
+        end
+    end
+    return {
+        {
+            text_func = function()
+                return T(_("Panel colors and shading: %1"), self:_scrimLabel())
+            end,
+            help_text = _("How much to shade the top panel and the footer so "
+                .. "the buttons stay legible over a picture. Transparent lets "
+                .. "the wallpaper through untouched, which reads well over a "
+                .. "plain texture and poorly over a busy photograph. Solid "
+                .. "hides the picture behind those strips entirely. Part of "
+                .. "the theme, as the wallpaper is."),
+            sub_item_table_func = function()
+                return self:_scrimSubItems()
+            end,
+        },
+        -- Frosted glass: the picture behind the panels blurred under their
+        -- tint. Greyed out where it has nothing to show: Transparent has no
+        -- panel, and Solid hides the picture.
+        {
+            text = _("Blur wallpaper behind panels"),
+            help_text = _("Blurs the wallpaper behind the top panel and the footer "
+                .. "before the shading goes over it, like frosted glass, so the "
+                .. "picture's detail does not compete with the buttons and text. "
+                .. "Worked out once per wallpaper, then reused. Part of the theme."),
+            keep_menu_open = true,
+            enabled_func = function()
+                local cur = self:_scrimStrength()
+                return cur > 0 and cur < 1
+            end,
+            checked_func = function()
+                return TP.partRead(Wallpaper.BLUR_SETTING) == true
+            end,
+            callback = toggle(Wallpaper.BLUR_SETTING),
+        },
+        -- Covers shelves can take list mode's one panel, behind the top
+        -- panel, the covers and the footer (issue 483), at the shading above.
+        {
+            text = _("Panel behind Covers shelves"),
+            help_text = _("Covers shelves get one panel behind the top panel, "
+                .. "the covers and the footer, as list shelves have, in place "
+                .. "of a plate under each title. Part of the theme."),
+            keep_menu_open = true,
+            checked_func = function()
+                return TP.partRead(Wallpaper.COVERS_PANEL_SETTING) == true
+            end,
+            callback = toggle(Wallpaper.COVERS_PANEL_SETTING),
+        },
+    }
+end
+
+
+-- The shading levels, coarse on purpose. A percentage nudger would be a
+-- pixel-peeping control for something the reader judges by looking at it, and
+-- five stops span the useful range: off, through frosted, to fully hidden.
+--
+-- Transparent is the same choice as the old "Transparent buttons" toggle, not
+-- merely equivalent to it: picking it sets that flag, so the hero's tag pills
+-- go see-through with the strips rather than drifting out of step.
+--
+-- name: what a theme.json's "panel_shading" calls the level (the English
+-- label in lower case; bookshelf_theme_pack.SHADING_LEVELS, kept the same by
+-- a test).
+Settings.SCRIM_LEVELS = {
+    { name = "transparent", value = 0,    label = function() return _("Transparent") end },
+    { name = "low",         value = 0.35, label = function() return _("Low") end },
+    { name = "moderate",    value = 0.6,  label = function() return _("Moderate") end },
+    { name = "heavy",       value = 0.85, label = function() return _("Heavy") end },
+    { name = "solid",       value = 1,    label = function() return _("Solid") end },
+}
+
+-- Light or dark, the reader's own (shelf_theme). A theme may set it in its
+-- theme.json; the reader's own look and Plain follow this.
+Settings.LIGHT_DARK = {
+    { value = "auto",  label = function() return _("Auto (follow night mode)") end },
+    { value = "light", label = function() return _("Light") end },
+    { value = "dark",  label = function() return _("Dark") end },
+}
+
+function Settings:_lightDark()
+    local ok, CP = pcall(require, "lib/bookshelf_cover_progress")
+    if not (ok and CP and CP.THEME_SETTING) then return "auto" end
+    return require("lib/bookshelf_theme_pack").partRead(CP.THEME_SETTING) or "auto"
+end
+
+function Settings:_lightDarkLabel()
+    local cur = self:_lightDark()
+    for _i, t in ipairs(Settings.LIGHT_DARK) do
+        if t.value == cur then return t.label() end
+    end
+    return cur
+end
+
+-- _lightDarkRow(): the reader's own light or dark, independent of KOReader's
+-- night mode (Auto follows it).
+function Settings:_lightDarkRow()
+    local CP = require("lib/bookshelf_cover_progress")
+    return {
+        text_func = function()
+            -- The card's sun or moon for the shelf's choice; Auto, both.
+            local v = self:_lightDark()
+            local g = (v == "light" and MenuIcons.LIGHT) or (v == "dark" and MenuIcons.DARK)
+                or MenuIcons.LIGHT_DARK
+            return MenuIcons.label(g, T(_("Light or dark: %1"), self:_lightDarkLabel()))
+        end,
+        help_text = _("Light or dark colors for the shelf, independently "
+            .. "of KOReader's night mode, so you can keep the rest of "
+            .. "KOReader light and still have a dark shelf. Auto follows "
+            .. "night mode. Covers and ornaments are pictures and are never "
+            .. "inverted; the wallpaper is inverted only when you ask for it."),
+        sub_item_table_func = function()
+            local rows = {}
+            for _i, t in ipairs(Settings.LIGHT_DARK) do
+                local value = t.value
+                rows[#rows + 1] = {
+                    text = t.label(),
+                    radio = true,
+                    checked_func = function() return self:_lightDark() == value end,
+                    keep_menu_open = true,
+                    callback = function(touchmenu_instance)
+                        require("lib/bookshelf_theme_pack").partSave(CP.THEME_SETTING, value)
+                        BookshelfSettings.flush()
+                        -- Spine renders bake palette colours and are cached per
+                        -- look, so the shelf is built again, not repainted.
+                        self:_markDirty()
+                        if touchmenu_instance then touchmenu_instance:updateItems() end
+                    end,
+                }
+            end
+            return rows
+        end,
+    }
+end
+
+-- The theme on screen's (Wallpaper.partRead: the seam).
+function Settings:_scrimStrength()
+    local Wallpaper = require("lib/bookshelf_wallpaper")
+    return Wallpaper.scrimStrength(Wallpaper.partRead)
+end
+
+function Settings:_scrimLabel()
+    local cur = self:_scrimStrength()
+    for _i, lvl in ipairs(Settings.SCRIM_LEVELS) do
+        if math.abs(lvl.value - cur) < 0.01 then return lvl.label() end
+    end
+    return tostring(math.floor(cur * 100 + 0.5)) .. "%"
+end
+
+function Settings:_scrimSubItems()
+    local Wallpaper = require("lib/bookshelf_wallpaper")
+    local TP = require("lib/bookshelf_theme_pack")
+    local rows = {}
+    for _i, lvl in ipairs(Settings.SCRIM_LEVELS) do
+        local value = lvl.value
+        rows[#rows + 1] = {
+            text = lvl.label(),
+            radio = true,
+            checked_func = function()
+                return math.abs(self:_scrimStrength() - value) < 0.01
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                -- Both keys every time. Writing only the one that changed
+                -- would leave the buttons flag stuck on from an earlier
+                -- Transparent, and scrimStrength short-circuits on it.
+                TP.partSave(Wallpaper.BUTTONS_SETTING, value <= 0)
+                TP.partSave(Wallpaper.SCRIM_SETTING, value)
+                BookshelfSettings.flush()
+                self:_markDirty()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+        }
+    end
+    -- And the panels' colours beneath the shading (the same rows as Colors).
+    rows[#rows].separator = true
+    for _i, r in ipairs(self:_panelColorItems(true)) do rows[#rows + 1] = r end
+    rows[#rows].separator = nil
+    return rows
+end
+
+
+-- _panelColorItems(outside) -> Panel colors, the one row the Colors menu and
+-- Wallpaper > Panel colors and shading both show (the maintainer wanted it
+-- beside the shading as well): the panels' tint and their text, in one pair
+-- picker. outside: not in Colors, so it edits the look on screen (_shelfSlot),
+-- not Colors' Light | Dark switch. The row ends its band (separator).
+function Settings:_panelColorItems(outside)
+    local CoverProgress = require("lib/bookshelf_cover_progress")
+    local function slot() if outside then self:_shelfSlot() end end
+    local function shown(field)
+        slot()
+        return Settings.valueText(CoverProgress.rawColors()[field])
+    end
+    return {
+        {
+            -- The top and footer panels' tint (Panel shading sets how much of
+            -- it) and their text. Unset: white or black from the theme, as
+            -- before; text unset with a color is Auto, black or white.
+            text_func = function()
+                local fg = shown("panel_ink")
+                local raw = CoverProgress.rawColors()
+                if type(raw.panel_ink) == "nil" and type(raw.panel_color) ~= "nil" then
+                    fg = _("Auto")
+                end
+                return T(_("%1: %2 on %3"), _("Panel colors"), fg, shown("panel_color"))
+            end,
+            help_text = _("The color of the top and bottom panels, blended over "
+                .. "the wallpaper as strongly as the shading says, and the color "
+                .. "of the text and icons on them. Left unset with a panel color, "
+                .. "the text is black or white, whichever reads on it. "
+                .. "Long-press to clear."),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                slot()
+                self:_pickColorPair({
+                    bg = { raw_key = "panel_color", field = "panel_color", default_pct = 0 },
+                    fg = { raw_key = "panel_ink", field = "panel_ink", default_pct = 100, auto = true },
+                    sample = "12:30  85%",
+                    start = "bg",
+                }, _("Panel colors"), touchmenu_instance)
+            end,
+            hold_callback = function(touchmenu_instance)
+                slot()
+                local TP = require("lib/bookshelf_theme_pack")
+                local suffix = CoverProgress.editSuffix()
+                TP.partDelete("panel_color" .. suffix)
+                TP.partDelete("panel_ink" .. suffix)
+                self:_markDirty()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+            separator = true,   -- end of the panel band
+        },
+    }
+end
+
+-- ── The colour picker, shared ──────────────────────────────────────────────
+--
+-- Lifted out of _colorsSubItems when the Wallpaper menu needed the same row.
+-- It was a closure over that builder's locals, so the alternative was a second
+-- copy that would drift.
+--
+-- "% black" semantics: ALWAYS describe what the reader SEES ON SCREEN,
+-- whatever the mode. In day mode the painted byte is what hits the panel
+-- (0xFF = white = 0% black). In night mode KOReader inverts the framebuffer
+-- at refresh, so a painted 0x00 ends up WHITE -- the picker flips the % so
+-- "100%" stays "dark on screen" either way.
+-- The reset glyph, from the shared table: see lib/bookshelf_menu_icons.lua
+-- for why it is Private-Use-Area only and why the glyph rides outside the
+-- translatable string.
+local ICON_RESET = MenuIcons.RESET .. "  "
+
+-- _isNight() -> true when the NIGHT slot is the one being edited: the slot
+-- the menu edits (CoverProgress.editSuffix: the one the shelf on screen
+-- paints from, unless Colors for: switched it), not whether KOReader is
+-- inverting. The night slot is stored
+-- pre-inverted for a frame that flips it, the day slot as it displays, and
+-- the palette corrects for the frame at paint time (resolvedColors' flip).
+-- So what the reader SEES converts to what is stored by the slot alone.
+-- Asking the frame instead got both pinned themes wrong: pinned Dark with
+-- KOReader in day mode, and pinned Light with KOReader in night mode, showed
+-- a picked pink as its opposite, green (issue 426 had matched the SLOT to the
+-- palette; this matches the conversion to it too).
+local function _isNight()
+    local CP = require("lib/bookshelf_cover_progress")
+    return CP.editSuffix() ~= ""
+end
+local function _byteToScreenPct(byte)
+    if _isNight() then
+        return math.floor(byte * 100 / 0xFF + 0.5)
+    end
+    return math.floor((0xFF - byte) * 100 / 0xFF + 0.5)
+end
+-- _rawToScreenPct(raw) -> the stored colour as "% black on screen", or nil.
+--
+-- The row label and the picker it opens both need this number, and they used
+-- to work it out separately: the label converted a stored hex through Rec.601
+-- luminance, the picker understood only a stored `grey` and fell back to the
+-- row's hardcoded default for anything else. So a hex-stored colour showed one
+-- number in the menu and a different one in the dialog -- the shelf plank read
+-- 46% then 45%, a point apart, which reads as a rounding bug rather than as
+-- the missing branch it was.
+local function _rawToScreenPct(raw)
+    if type(raw) ~= "table" then return nil end
+    if raw.grey then return _byteToScreenPct(raw.grey) end
+    if raw.hex then
+        local hex = raw.hex
+        local r = tonumber(hex:sub(2, 3), 16) or 0
+        local g = tonumber(hex:sub(4, 5), 16) or 0
+        local b = tonumber(hex:sub(6, 7), 16) or 0
+        -- Rec.601 luminance: the grey a colour panel's value would read as.
+        return _byteToScreenPct(math.floor(0.299 * r + 0.587 * g + 0.114 * b + 0.5))
+    end
+    return nil
+end
+
+-- _colorScreen() -> the screen shows colour: the ONE check that picks the
+-- palette's colours over its greys and the form a row prints its value in
+-- (a hex, or a grey's name), so the two cannot disagree.
+local function _colorScreen()
+    local Screen = require("device").screen
+    return (Screen.isColorEnabled and Screen:isColorEnabled()) and true or false
+end
+
+-- _shownHex(raw, raw_key) -> the stored colour as the "#RRGGBB" the reader
+-- sees, as the palette shows it: the night slot is stored pre-inverted
+-- (except the plank's, stored as it displays), and a grey is a hex too.
+local function _shownHex(raw, raw_key)
+    if type(raw) ~= "table" then return nil end
+    local shown = raw
+    if _isNight() and raw_key ~= "spine_plank_color" then
+        shown = require("lib/bookshelf_color").invertValue(raw)
+    end
+    if type(shown) ~= "table" then return nil end
+    if shown.hex then return shown.hex:upper() end
+    if shown.grey then
+        local g = string.format("%02X", shown.grey)
+        return "#" .. g .. g .. g
+    end
+    return nil
+end
+
+-- _shadeName(pct) -> a grey said in a word, from "% black on screen": what
+-- a greyscale screen's rows show now its picker is chips of grey, not a "%
+-- black" number that read the wrong way round in night mode.
+local function _shadeName(pct)
+    if pct <= 4 then return _("White") end
+    if pct <= 29 then return _("Light gray") end
+    if pct <= 69 then return _("Gray") end
+    if pct <= 94 then return _("Dark gray") end
+    return _("Black")
+end
+Settings._shadeName = _shadeName   -- for tests
+
+-- _valueText(raw, raw_key) -> a colour row's value, in the form the picker it
+-- opens speaks: "#RRGGBB" on a colour screen (the palette, with its hex
+-- field), the grey's name elsewhere (_shadeName: the picker's chips of grey),
+-- whether it was stored as a grey or a hex.
+local function _valueText(raw, raw_key)
+    if type(raw) ~= "table" then return _("Default") end
+    if _colorScreen() then
+        local hex = _shownHex(raw, raw_key)
+        if hex then return hex end
+    end
+    local p = _rawToScreenPct(raw)
+    return p and _shadeName(p) or _("Default")
+end
+
+-- The row label for a stored colour ("default", "#RRGGBB", "40%"), for the
+-- colour rows outside this menu (a micro-module's own card colours).
+Settings.valueText = _valueText
+
+local function _screenPctToByte(pct)
+    if _isNight() then
+        return math.floor(pct * 0xFF / 100 + 0.5)
+    end
+    return 0xFF - math.floor(pct * 0xFF / 100 + 0.5)
+end
+
+-- Repaint the shelf after a setting changes. Each sub-item builder used to
+-- define its own; this is the one they delegate to.
+function Settings:_markDirty()
+    if self._bw and self._bw._rebuild then
+        self._bw:_rebuild()
+        UIManager:setDirty(self._bw, "ui")
+    end
+end
+
+-- _shelfSlot(): the colour slot back to the one the shelf on screen paints
+-- from. "Colors for: Light | Dark" switches it for the Colors menu only; the
+-- menu resets it each time it opens, and every colour row outside it (Color
+-- behind wallpaper, the plank colour) resets it too, so a switch made in
+-- Colors never carries over to them.
+function Settings:_shelfSlot()
+    pcall(function() require("lib/bookshelf_cover_progress").setEditSlot(nil) end)
+end
+
+-- _colorValueLabel(raw_key, default_pct) -> the row's right-hand value.
+--
+-- The colours menu's own valueLabel reads through CoverProgress.rawColors(),
+-- which is keyed on that menu's FIELD names. This one reads the storage key
+-- directly, so a setting that lives outside that table -- the wallpaper's
+-- background -- can still show its value the same way, in the same "% black
+-- on screen" terms, with the same day/night key suffix.
+function Settings:_colorValueLabel(raw_key, _default_pct)
+    local CoverProgress = require("lib/bookshelf_cover_progress")
+    -- Only the reader's own look rows (outside Colors) ask this: the slot
+    -- the shelf on screen paints from, never the one Colors was left on.
+    self:_shelfSlot()
+    local suffix = CoverProgress.editSuffix()
+    return _valueText(require("lib/bookshelf_theme_pack").partRead(raw_key .. suffix), raw_key)
+end
+
+-- _pickPlank(touchmenu_instance, refresh, before) -- the plank's colour
+-- dialog, opened by the plank picker's Plain color. The plank is the colour
+-- once a colour is picked; Revert puts back the plank that was there before
+-- (before: the choice the picker replaced; bookshelf_theme_pack).
+-- on_done (optional): the dialog closed, however; the plank picker passes it
+-- to come back to itself instead of to the menu, which it keeps hidden.
+function Settings:_pickPlank(touchmenu_instance, refresh, before, on_done)
+    local TP = require("lib/bookshelf_theme_pack")
+    self:_shelfSlot()
+    refresh = refresh or function() self:_markDirty() end
+    before = before or TP.plankChoice()
+    return self:_pickColor("spine_plank_color", "plank", 45,
+        _("Shelf plank color"), touchmenu_instance, refresh, nil, {
+            on_colour = function() TP.choosePlank("colour") end,
+            revert = function() TP.choosePlank(before) end,
+            on_done = on_done,
+        })
+end
+
+-- _hidePickerMenu(touchmenu_instance) -> restore: KOReader's menu out of the
+-- way while a picker whose choices show on the shelf is open, and a closure
+-- that brings it back, once, with its rows refreshed. Through the plugin's
+-- hideMenu, which only hides a real menu container: a duck-typed shim (a menu
+-- shortcut from the start menu, bookshelf_menu_host) is refreshed instead of
+-- being pushed onto the window stack, where it would crash the next paint.
+function Settings:_hidePickerMenu(touchmenu_instance)
+    local plugin = self._plugin
+    local restore
+    if plugin and plugin.hideMenu then
+        restore = plugin:hideMenu(touchmenu_instance)
+    else
+        restore = function()
+            if touchmenu_instance and touchmenu_instance.updateItems then touchmenu_instance:updateItems() end
+        end
+    end
+    local done = false
+    return function()
+        if done then return end
+        done = true
+        restore()
+    end
+end
+
+-- _plankRow(markDirty) -> the "Plank" row: names the reader's own plank and
+-- opens the plank picker. One place only, beside the wallpaper rows.
+function Settings:_plankRow(markDirty)
+    markDirty = markDirty or function() self:_markDirty() end
+    return {
+        text_func = function()
+            local lbl = require("lib/bookshelf_theme_pack").plankRowLabel()
+            -- The icon a Theme library card shows for a plank.
+            return MenuIcons.label(MenuIcons.PLANK, T(_("Plank: %1"),
+                lbl or (_("color") .. " " .. self:_colorValueLabel("spine_plank_color"))))
+        end,
+        help_text = _("The plank the Spines style stands its books on: a plain"
+            .. " color, the built-in oak, or a plank from an ornament pack."),
+        keep_menu_open = true,
+        callback = function(touchmenu_instance)
+            local restore = self:_hidePickerMenu(touchmenu_instance)
+            require("lib/bookshelf_plank_browser").show({
+                on_closed = restore,
+                -- Each tap in the picker: the shelf behind shows the plank at
+                -- once. On Spines only its rows are rebuilt (the hero and
+                -- chips do not change); else the whole shelf.
+                on_change = function()
+                    local bw = self._bw
+                    if bw and bw._swapShelvesInPlace and bw._isSpineMode
+                            and bw:_isSpineMode() then
+                        bw:_swapShelvesInPlace()
+                        UIManager:setDirty(bw, "ui")   -- the band under the last row too
+                    else
+                        markDirty()
+                    end
+                end,
+                pick_colour = function(before, on_done)
+                    self:_pickPlank(touchmenu_instance, markDirty, before, on_done)
+                end,
+            })
+        end,
+        -- Long-press: the plank colour back to the default, as on the other
+        -- colour rows.
+        hold_callback = function(touchmenu_instance)
+            local CoverProgress = require("lib/bookshelf_cover_progress")
+            self:_shelfSlot()
+            local suffix = CoverProgress.editSuffix()
+            require("lib/bookshelf_theme_pack").partDelete("spine_plank_color" .. suffix)
+            markDirty()
+            if touchmenu_instance then touchmenu_instance:updateItems() end
+        end,
+    }
+end
+
+-- wood.store (optional): { partRead, partSnapshot, partSave, partDelete,
+-- partRestore } in place of the theme's, for a colour kept elsewhere.
+-- wood.on_done (optional): runs once when the dialog closes, however, and the
+-- menu is then left alone (the caller keeps it hidden): the palette is handed
+-- a stand-in menu whose refresh is on_done.
+-- wood (optional, the plank only): { on_colour = fn, revert = fn } -- picking
+-- a colour makes the plank the colour (on_colour), Revert restores the plank
+-- that was there. special_tile (a palette tile: Transparent) is passed
+-- through when given, on colour and greyscale screens alike; on_default runs
+-- when Default is chosen (Shelf menu background: Default is the bar again).
+-- _paintedRaw(field) -> what the shelf paints for a colour left unset, in the
+-- stored shape ({ grey } / { hex }), or nil. rawColors() has it for most;
+-- Panel text left unset with a panel colour is Auto, black or white, whichever
+-- reads on the panel (CoverProgress.panelInk), which rawColors() leaves nil.
+-- The picker opened on 100% black over a mid grey panel whose text was white.
+local function _paintedRaw(field)
+    local CoverProgress = require("lib/bookshelf_cover_progress")
+    local raw = CoverProgress.rawColors()[field]
+    if type(raw) ~= "nil" or field ~= "panel_ink" or not CoverProgress.panelInk then return raw end
+    local ok, c = pcall(CoverProgress.panelInk)
+    if not ok or type(c) == "nil" then return nil end
+    local Blitbuffer = require("ffi/blitbuffer")
+    if Blitbuffer.isColor8 and Blitbuffer.isColor8(c) then return { grey = c:getColor8().a } end
+    local ok_rgb, rgb = pcall(function() return c:getColorRGB32() end)
+    if not ok_rgb then return nil end
+    return { hex = string.format("#%02X%02X%02X", rgb:getR(), rgb:getG(), rgb:getB()) }
+end
+
+function Settings:_pickColor(raw_key, field, default_pct, title,
+                             touchmenu_instance, refresh, anchor, wood)
+    local CoverProgress = require("lib/bookshelf_cover_progress")
+    local Color         = require("lib/bookshelf_color")
+        refresh = refresh or function() self:_markDirty() end
+        -- Each swatch tap is shown by the picker at once; what it costs
+        -- behind is kept for the taps to pause: the settings held in memory
+        -- while the picker is open (one write as it closes, not ~130 ms a
+        -- tap on a PW5) and the shelf rebuilt once, 0.35 s after the last
+        -- tap, not per tap (perf review 2026-10-31). Not when something
+        -- else is holding the writes already (the Theme library).
+        local ok_o, Orn = pcall(require, "lib/bookshelf_ornaments")
+        local own_defer = ok_o and Orn and Orn.beginDeferred and not Orn._defer
+        if own_defer then Orn.beginDeferred() end
+        local now_refresh, pending = refresh, false
+        local function fire()
+            pending = false
+            now_refresh()
+        end
+        refresh = function()
+            pending = true
+            UIManager:unschedule(fire)
+            UIManager:scheduleIn(0.35, fire)
+        end
+        local function onClosed()
+            UIManager:unschedule(fire)
+            if pending then fire() end
+            if own_defer then Orn.endDeferred() end
+        end
+        -- title: the picker's title.
+        -- wood.on_done: once, when the dialog closes; the caller's menu is
+        -- not touched (see above).
+        local on_done, menu_for_dialog = nil, touchmenu_instance
+        if wood and wood.on_done then
+            local fired = false
+            on_done = function()
+                if fired then return end
+                fired = true
+                wood.on_done()
+            end
+            menu_for_dialog = { updateItems = on_done }
+        end
+        -- Suffix routes day vs night-mode storage to separate keys so
+        -- editing in night mode doesn't clobber the user's day colors
+        -- and vice versa. Mirrors CoverProgress.resolvedColors().
+        local suffix = CoverProgress.editSuffix()
+        local key      = raw_key .. suffix
+        -- Read and written through the one seam: Custom theme's key, or the
+        -- edits to the theme on screen (bookshelf_theme_pack.partSave).
+        -- wood.store (optional): somewhere else to keep it, with the same
+        -- five calls -- a micro-module's own card colours live on the module
+        -- (bookshelf_module_card_menu).
+        local TP       = (wood and wood.store) or require("lib/bookshelf_theme_pack")
+        local raw      = TP.partRead(key)
+        local before   = TP.partSnapshot(key)
+
+        local colour = _colorScreen()
+        if colour then
+            -- The night slot is stored PRE-INVERTED, for a frame that flips it
+            -- (a grey goes through _screenPctToByte the same way). The picker speaks in what the reader SEES,
+            -- so it inverts on the way in and out; without that a colour
+            -- picked in night mode displayed as its opposite -- red as cyan.
+            -- The plank is the exception: stored as it DISPLAYS in both
+            -- slots, and pre-inverted by the spine shelf itself against the
+            -- screen (see resolvedColors' plank note).
+            local night = _isNight() and raw_key ~= "spine_plank_color"
+            local current_hex = _shownHex(raw, raw_key)
+            -- With the wood on, no colour swatch is the current choice.
+            local wood_on = wood and wood.special_tile and wood.special_tile.selected
+            if wood_on then current_hex = nil end
+            -- Nothing stored: the hex field still opens on the colour the row
+            -- shows (its default), not empty. The wood has no hex to show.
+            local hex_text
+            if not current_hex and not wood_on then
+                hex_text = _shownHex(_paintedRaw(field), raw_key)
+            end
+            self._plugin:showColorPicker(
+                title, current_hex, Color.defaultHexFor(field),
+                function(new_hex)
+                    local stored = Color.toStorageShape(new_hex)
+                    if night then stored = Color.invertValue(stored) end
+                    TP.partSave(key, stored)
+                    if wood and wood.on_colour then wood.on_colour() end
+                    refresh()
+                end,
+                function()
+                    TP.partDelete(key)
+                    if wood and wood.on_default then wood.on_default() end
+                    refresh()
+                end,
+                function()
+                    TP.partRestore(key, before)
+                    if wood and wood.revert then wood.revert() end
+                    refresh()
+                end,
+                menu_for_dialog, nil, nil, wood and wood.special_tile or nil, hex_text,
+            { anchor = anchor, on_closed = onClosed })
+            return
+        end
+
+        -- A greyscale screen: the same palette, its chips the greys from
+        -- white to black as they LOOK on screen (the palette's greys mode),
+        -- in place of the "% black" dialog, whose number was hard to read the
+        -- right way round in night mode (darkness, or brightness?). It hands
+        -- back the grey as seen; _screenPctToByte stores what paints it,
+        -- night slot included, as the dialog did.
+        --
+        -- Nothing stored: the chip marked is what the shelf PAINTS (as the
+        -- palette's hex field does), not the caller's default_pct, which had
+        -- drifted from the painted defaults; default_pct stays for the
+        -- colours rawColors() leaves nil on purpose and keys it lacks.
+        local shown_default = _rawToScreenPct(_paintedRaw(field)) or default_pct
+        local current = _rawToScreenPct(raw) or shown_default
+        local function seenHex(pct)
+            local v = math.floor(0xFF * (100 - pct) / 100 + 0.5)
+            return string.format("#%02X%02X%02X", v, v, v)
+        end
+        local wood_on = wood and wood.special_tile and wood.special_tile.selected
+        self._plugin:showColorPicker(
+            title, (not wood_on) and seenHex(current) or nil, nil,
+            function(seen_hex)
+                local v = tonumber(seen_hex:sub(2, 3), 16) or 0
+                local pct = math.floor((0xFF - v) * 100 / 0xFF + 0.5)
+                TP.partSave(key, { grey = _screenPctToByte(pct) })
+                if wood and wood.on_colour then wood.on_colour() end
+                refresh()
+            end,
+            function()
+                TP.partDelete(key)
+                if wood and wood.on_default then wood.on_default() end
+                refresh()
+            end,
+            function()
+                TP.partRestore(key, before)
+                if wood and wood.revert then wood.revert() end
+                refresh()
+            end,
+            menu_for_dialog, nil, nil, wood and wood.special_tile or nil, nil,
+            { greys = true, anchor = anchor, on_closed = onClosed })
+    end
+
+-- The pair picker's slots (Settings:_pickColorPair), in a table to keep the
+-- chunk's locals few. PairSlot.build(name, def, TP, store, colour, refresh) -> a
+-- slot for showColorPairPicker, its writes through TP. def: { raw_key, field,
+-- default_pct, auto, special_tile, default_hex }. default_hex (optional): the
+-- colour shown for the slot left unset (hex field and preview), as the reader
+-- sees it, in place of what _paintedRaw(field) says. Without a store a slot is _pickColor's:
+-- the edit slot's key, the night slot pre-inverted, a grey stored as the byte
+-- that paints it. With one (a series' box look) the key is the slot's name,
+-- "bg" or "fg", and the colour is stored as picked: night mode inverts it as
+-- it inverts a spine. A store with `themed = true` is kept as the theme is
+-- (see PairSlot.build); its keys are the pair's raw_keys.
+local PairSlot = {}
+-- A stored colour as "#RRGGBB" as it is stored, not turned back for the night
+-- slot (a store's colours are kept as picked).
+function PairSlot.hexAsStored(v)
+    if type(v) ~= "table" then return nil end
+    if type(v.hex) == "string" then return v.hex:upper() end
+    if v.grey then
+        local g = string.format("%02X", math.max(0, math.min(255, math.floor(v.grey + 0.5))))
+        return "#" .. g .. g .. g
+    end
+    return nil
+end
+-- Keep in step with its twin, Settings:_pickColor (the single colour's slot).
+function PairSlot.build(name, def, TP, store, colour, refresh)
+    -- A store with `themed` set keeps its colours as the theme does (the
+    -- edit slot's key, night pre-inverted, a grey as its byte): a module
+    -- card's. Any other store keeps them as picked, under "bg" / "fg".
+    local plain = store and not store.themed
+    local key = name
+    if not plain then key = def.raw_key .. require("lib/bookshelf_cover_progress").editSuffix() end
+    local raw = TP.partRead(key)
+    local before = TP.partSnapshot(key)
+    local slot = { special_tile = def.special_tile }
+    function slot.on_default() TP.partDelete(key); refresh() end
+    function slot.on_revert() TP.partRestore(key, before); refresh() end
+    if def.auto then
+        slot.auto_tile = { label = _("Auto"), selected = type(raw) == "nil",
+            on_tap = function() TP.partDelete(key); refresh() end }
+    end
+    local special_on = def.special_tile and def.special_tile.selected
+    local tile_on = special_on or (slot.auto_tile and slot.auto_tile.selected)
+    if colour then
+        local Color = require("lib/bookshelf_color")
+        local night = not plain and _isNight() and def.raw_key ~= "spine_plank_color"
+        local function shown(v)
+            if plain then return PairSlot.hexAsStored(v) end
+            return _shownHex(v, def.raw_key)
+        end
+        if not tile_on then slot.current_hex = shown(raw) end
+        if not slot.current_hex and not special_on then
+            slot.hex_text = def.default_hex and def.default_hex:upper() or shown(_paintedRaw(def.field))
+        end
+        function slot.on_apply(new_hex)
+            local stored = Color.toStorageShape(new_hex)
+            if night then stored = Color.invertValue(stored) end
+            TP.partSave(key, stored)
+            refresh()
+        end
+        return slot
+    end
+    -- Greys: what the shelf paints when nothing is stored, as _pickColor.
+    local function pct(v)
+        local p = _rawToScreenPct(v)
+        if p and plain and _isNight() then p = 100 - p end  -- a store's is as stored
+        return p
+    end
+    local function seenHex(p)
+        local v = math.floor(0xFF * (100 - p) / 100 + 0.5)
+        return string.format("#%02X%02X%02X", v, v, v)
+    end
+    -- default_hex is as seen, so its grey is not turned back for the night slot.
+    local seen_default = def.default_hex and _rawToScreenPct({ hex = def.default_hex })
+    if seen_default and _isNight() then seen_default = 100 - seen_default end
+    local shown_default = seen_default or pct(_paintedRaw(def.field)) or def.default_pct or 0
+    if not tile_on then slot.current_hex = seenHex(pct(raw) or shown_default) end
+    if not slot.current_hex and not special_on then slot.hex_text = seenHex(shown_default) end
+    function slot.on_apply(seen_hex)
+        local v = tonumber(seen_hex:sub(2, 3), 16) or 0
+        if plain then
+            TP.partSave(key, { grey = v })
+        else
+            TP.partSave(key, { grey = _screenPctToByte(math.floor((0xFF - v) * 100 / 0xFF + 0.5)) })
+        end
+        refresh()
+    end
+    return slot
+end
+
+-- A box's background and text in one picker (showColorPairPicker).
+-- pair: { bg = def, fg = def, sample, start = "bg"|"fg" }, def as
+-- PairSlot.build's. store (optional): the five calls of _pickColor's
+-- wood.store, for both slots, plus flush(), run once as the picker closes.
+-- As _pickColor: the writes held in memory while it is open, the shelf
+-- refreshed once 0.35 s after the last tap, Default clears both and Cancel
+-- restores both (the picker calls both slots).
+-- The default colour for a field with nothing painted raw, as a hex the pair
+-- picker shows for the slot left unset. Colour screens only: a grey screen
+-- keeps its default_pct.
+function Settings:_defaultHexOnColour(field)
+    if not _colorScreen() then return nil end
+    return require("lib/bookshelf_color").defaultHexFor(field)
+end
+
+function Settings:_pickColorPair(pair, title, touchmenu_instance, refresh, anchor, store)
+    refresh = refresh or function() self:_markDirty() end
+    local ok_o, Orn = pcall(require, "lib/bookshelf_ornaments")
+    local own_defer = ok_o and Orn and Orn.beginDeferred and not Orn._defer
+    if own_defer then Orn.beginDeferred() end
+    local now_refresh, pending = refresh, false
+    local function fire()
+        pending = false
+        now_refresh()
+    end
+    local function later()
+        pending = true
+        UIManager:unschedule(fire)
+        UIManager:scheduleIn(0.35, fire)
+    end
+    local function onClosed()
+        UIManager:unschedule(fire)
+        if pending then fire() end
+        if store and store.flush then store.flush() end
+        if own_defer then Orn.endDeferred() end
+    end
+    local TP = store or require("lib/bookshelf_theme_pack")
+    local colour = _colorScreen()
+    local bg = PairSlot.build("bg", pair.bg, TP, store, colour, later)
+    local fg = PairSlot.build("fg", pair.fg, TP, store, colour, later)
+    bg.label, fg.label = _("Background"), _("Text")
+    self._plugin:showColorPairPicker{
+        title = title, sample = pair.sample, start = pair.start,
+        greys = not colour, anchor = anchor, on_closed = onClosed,
+        touchmenu_instance = touchmenu_instance,
+        slots = { bg = bg, fg = fg },
+    }
+end
+
+-- Ornaments: where the pieces come from, and how many are installed. There is
+-- no frequency here on purpose -- that is a PER-SHELF pin, set in the shelf
+-- style dialog where the mode it affects is on screen, and a library default
+-- behind it would be a trap (maintainer). So this row exists to say the folder
+-- is there and to send the reader to the control, which is otherwise the one
+-- thing about ornaments nothing on screen mentions.
+--
+-- The count is safe in a text_func: M.list() is TTL-cached and keyed on the
+-- folder, so repainting the menu does not rescan.
+function Settings:_ornamentsRow()
+    local function orn()
+        local ok, O = pcall(require, "lib/bookshelf_ornaments")
+        return ok and O or nil
+    end
+    return {
+        text_func = function()
+            local O = orn()
+            local n, total = 0, 0
+            if O and O.list then
+                -- The theme being edited: the set the theme on screen
+                -- deals, or the collection's (bookshelf_theme_pack.editPool).
+                local ok, list = pcall(function()
+                    return O.listFor(require("lib/bookshelf_theme_pack").editPool())
+                end)
+                n = (ok and list) and #list or 0
+                local ok_a, all = pcall(function() return #O.listAll() end)
+                total = ok_a and all or n
+            end
+            local icon = (O and O.COLLECTION_ICON) and (O.COLLECTION_ICON .. "  ") or ""
+            return icon .. T(_("Ornaments: %1 of %2 on"), n, total)
+        end,
+        help_text_func = function()
+            local O = orn()
+            local dir = (O and O.dir and O.dir()) or "?"
+            return T(_("Small pieces that stand in the gaps on a spine shelf. "
+                .. "Drop PNG or SVG files into %1 and they appear there; a "
+                .. "folder of them there is a pack, switched on and off as one.\n\n"
+                .. "Tap to browse them, hide or show them, or delete them. "
+                .. "How often they appear is set per shelf: long-press a shelf, "
+                .. "then View mode."), dir)
+        end,
+        keep_menu_open = true,
+        -- Browse, switch off and on, delete; packs are its chips.
+        callback = function(touchmenu_instance)
+            require("lib/bookshelf_ornament_browser").show(function()
+                local bw = self._bw
+                if bw and bw._rebuild then
+                    bw:_rebuild()
+                    UIManager:setDirty(bw, "ui")
+                end
+                if touchmenu_instance and touchmenu_instance.updateItems then
+                    touchmenu_instance:updateItems()
+                end
+            end)
+        end,
+    }
+end
+
+-- New ornaments first or last in the deck (lib/bookshelf_ornament_deck): first
+-- by default, so a reader who adds some sees them; last for a shelf that stays
+-- put, where everything already there keeps its place (maintainer).
+function Settings:_newOrnamentsRow()
+    local Deck = require("lib/bookshelf_ornament_deck")
+    local function choice(label, value)
+        return {
+            text = label,
+            checked_func = function()
+                return Deck.newAtStart() == (value == "start")
+            end,
+            radio = true,
+            keep_menu_open = true,
+            callback = function()
+                BookshelfSettings.save(Deck.NEW_AT_KEY, value)
+                BookshelfSettings.flush()
+            end,
+        }
+    end
+    return {
+        text_func = function()
+            return T(_("New ornaments go: %1"), Deck.newAtStart() and _("first") or _("last"))
+        end,
+        help_text = _("Where ornaments you add join the order they are dealt onto the shelf in. First: you see them straight away, and the pieces already there move along to make room. Last: your shelf stays as it is, and the new ones come round in their turn."),
+        sub_item_table = {
+            choice(_("First, so you see them"), "start"),
+            choice(_("Last, so your shelf stays put"), "end"),
+        },
+    }
+end
+
 function Settings:_colorsSubItems()
     local CoverProgress = require("lib/bookshelf_cover_progress")
+    -- Opens on the slot the shelf on screen paints from.
+    CoverProgress.setEditSlot(nil)
     local Color        = require("lib/bookshelf_color")
     local Screen        = require("device").screen
 
@@ -1373,50 +2977,20 @@ function Settings:_colorsSubItems()
     -- the % so "100%" stays "dark on screen" regardless of mode. The
     -- two helpers below do that conversion, used by both valueLabel
     -- (read) and pickColor (read + write).
-    local function _isNight()
-        return G_reader_settings:isTrue("night_mode") or false
-    end
-    local function _byteToScreenPct(byte)
-        if _isNight() then
-            return math.floor(byte * 100 / 0xFF + 0.5)
-        end
-        return math.floor((0xFF - byte) * 100 / 0xFF + 0.5)
-    end
-    local function _screenPctToByte(pct)
-        if _isNight() then
-            return math.floor(pct * 0xFF / 100 + 0.5)
-        end
-        return 0xFF - math.floor(pct * 0xFF / 100 + 0.5)
-    end
 
+
+    -- The value in the picker's own terms, through the one derivation, so
+    -- the row and its dialog cannot disagree.
     local function valueLabel(field)
-        local raw = CoverProgress.rawColors()[field]
-        if not raw then return _("default") end
-        if raw.hex then
-            if Screen:isColorEnabled() then return raw.hex end
-            -- B&W device: render hex as the Rec.601 luminance %. Routes
-            -- through the screen-pct helper so the displayed value
-            -- matches what the panel will actually show after night-mode
-            -- inversion (if active).
-            local hex = raw.hex
-            local r = tonumber(hex:sub(2, 3), 16) or 0
-            local g = tonumber(hex:sub(4, 5), 16) or 0
-            local b = tonumber(hex:sub(6, 7), 16) or 0
-            local lum = math.floor(0.299 * r + 0.587 * g + 0.114 * b + 0.5)
-            return _byteToScreenPct(lum) .. "%"
-        end
-        if raw.grey then
-            return _byteToScreenPct(raw.grey) .. "%"
-        end
-        return _("default")
+        return _valueText(CoverProgress.rawColors()[field])
     end
 
     -- raw_key   : the BookshelfSettings storage key (e.g. "progress_fill").
     -- field     : the bookshelf_color DEFAULT_HEX field name (e.g. "fill").
     --             Decoupled from raw_key so the color-picker default tile
     --             can stay stable even as new storage keys are introduced.
-    -- default_pct: greyscale nudge dialog default (% black) for the
-    --             pre-color-mode picker path on Kindle / older Kobo.
+    -- default_pct: the grey a greyscale screen's picker marks when nothing
+    --             is stored and the shelf paints nothing of its own (% black).
     -- Chip-bar colours change how ONE strip is painted, nothing else, so they
     -- must not go through markDirty() -> _bw:_rebuild(): that re-reads the
     -- library and re-renders every cover, per nudge step, which is why adjusting
@@ -1435,98 +3009,120 @@ function Settings:_colorsSubItems()
 
     -- refresh/anchor default to the whole-shelf rebuild and a centred dialog, so
     -- every existing colour row is unaffected.
+    -- Thin delegate: the picker itself is a method now, so the Wallpaper
+    -- menu's background-colour row can use the very same one rather than
+    -- growing a second, subtly different copy.
     local function pickColor(raw_key, field, default_pct, title, touchmenu_instance,
-                             refresh, anchor)
-        refresh = refresh or markDirty
-        -- Suffix routes day vs night-mode storage to separate keys so
-        -- editing in night mode doesn't clobber the user's day colors
-        -- and vice versa. Mirrors CoverProgress.resolvedColors().
-        local suffix = CoverProgress.modeSuffix and CoverProgress.modeSuffix() or ""
-        local key      = raw_key .. suffix
-        local raw      = BookshelfSettings.read(key)
-        local original = raw
-
-        if Screen:isColorEnabled() then
-            local current_hex
-            if raw and raw.hex then current_hex = raw.hex
-            elseif raw and raw.grey then
-                local g = string.format("%02X", raw.grey)
-                current_hex = "#" .. g .. g .. g
-            end
-            self._plugin:showColorPicker(
-                title, current_hex, Color.defaultHexFor(field),
-                function(new_hex)
-                    BookshelfSettings.save(key, Color.toStorageShape(new_hex))
-                    refresh()
-                end,
-                function()
-                    BookshelfSettings.delete(key)
-                    refresh()
-                end,
-                function()
-                    if original == nil then
-                        BookshelfSettings.delete(key)
-                    else
-                        BookshelfSettings.save(key, original)
-                    end
-                    refresh()
-                end,
-                touchmenu_instance)
-            return
-        end
-
-        local byte
-        if raw and raw.grey then byte = raw.grey end
-        -- Nudge dialog speaks in "% black on screen". _byteToScreenPct
-        -- handles the inversion in night mode so the user picks what
-        -- they want to SEE; _screenPctToByte does the inverse when we
-        -- write back, so the paint byte stored is whatever produces
-        -- that on-screen result through the framework's render path.
-        local current = byte and _byteToScreenPct(byte) or default_pct
-        self:showNudgeDialog(title, current, 0, 100, default_pct, "%",
-            function(val)
-                BookshelfSettings.save(key, { grey = _screenPctToByte(val) })
-                refresh()
-            end,
-            nil, nil, nil, touchmenu_instance,
-            function()
-                BookshelfSettings.delete(key)
-                refresh()
-            end,
-            _("Default"), nil, anchor)
+                             refresh, anchor, wood)
+        return self:_pickColor(raw_key, field, default_pct, title,
+                               touchmenu_instance, refresh or markDirty, anchor, wood)
     end
 
     -- Helper for the hold-to-reset path so we don't repeat the suffix
     -- decision per row. Deletes the active mode's storage key.
     local function deleteModeKey(base)
-        local suffix = CoverProgress.modeSuffix and CoverProgress.modeSuffix() or ""
-        BookshelfSettings.delete(base .. suffix)
+        local suffix = CoverProgress.editSuffix()
+        require("lib/bookshelf_theme_pack").partDelete(base .. suffix)
+    end
+    -- The shelf menu without its bar: one setting for both slots, a part of
+    -- the theme on screen (bookshelf_theme_pack.PART_KEYS).
+    local TRANSPARENT_KEY = "chip_bar_transparent"
+    local function transparentBar()
+        return require("lib/bookshelf_theme_pack").partRead(TRANSPARENT_KEY) == true
     end
 
-    return {
+    -- Panel colors, built where the Wallpaper menu's panel row is built too
+    -- (_panelColorItems).
+    local panel_rows = self:_panelColorItems()
+    local items = {
         {
-            text_func = function()
-                if G_reader_settings:isTrue("night_mode") then
-                    return _("\xe2\x97\x90 Editing night-mode colors (tap to switch)")
-                end
-                return _("\xe2\x98\x80 Editing day-mode colors (tap to switch)")
-            end,
+            -- First, set apart: at the end it was a page of its own, so the
+            -- page arrows moved (maintainer, 2026-10-08). Both slots.
+            text = ICON_RESET .. _("Reset to default colors"),
             keep_menu_open = true,
-            separator = true,
             callback = function(touchmenu_instance)
-                -- Toggle KOReader's night-mode setting + broadcast the
-                -- ToggleNightMode event so the FB inversion path runs
-                -- exactly as it does when the user toggles from the
-                -- gear menu / a gesture. The colour menu's text_func
-                -- runs again on the next paint, so the header label
-                -- flips itself.
-                local Event = require("ui/event")
-                UIManager:broadcastEvent(Event:new("ToggleNightMode"))
+                -- MUST list every key a row in this menu can write, or Reset
+                -- silently leaves that colour set (the chip pair was missed when
+                -- it was added, #294). _test_settings_font_scale.lua compares this
+                -- list against the pickColor call sites to keep them in step.
+                local keys = {
+                    "ink_color",
+                    "progress_fill", "progress_track",
+                    "bookmark_color", "complete_bookmark_color",
+                    "favorite_star_color", "favorite_heart_color",
+                    "rating_star_color",
+                    "badge_fg", "badge_bg", "border_color",
+                    "chrome_bg", "chip_bar_transparent",
+                    "module_bg", "module_border", "panel_bg",
+                    "panel_color", "panel_ink",
+                    "selection_color", "card_shadow_color",
+                    "spine_plank_color",
+                    "folder_overlay_bg", "folder_overlay_fg",
+                    "chip_selected_bg", "chip_selected_fg",
+                }
+                -- Clear both day AND night variants so "Reset" lives up
+                -- to its name regardless of which mode the menu is in. On a
+                -- theme its colours are edited to the defaults, and nothing
+                -- of the reader's own changes (partClear).
+                require("lib/bookshelf_theme_pack").partClear(keys)
                 markDirty()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+            separator = true,
+        },
+        {
+            -- Which of the reader's two colour sets the rows show and edit:
+            -- the light one or the dark one. Switching it changes nothing
+            -- else -- not KOReader's night mode, not the shelf (maintainer,
+            -- 2026-10-07: the old row toggled night mode, and with a dark
+            -- theme the light colours could not be reached at all).
+            text_func = function()
+                if _isNight() then
+                    return "\xe2\x97\x90 " .. T(_("Colors for: %1"), _("Dark"))
+                end
+                return "\xe2\x98\x80 " .. T(_("Colors for: %1"), _("Light"))
+            end,
+            help_text = _("Your colors come in two sets, one for a light shelf "
+                .. "and one for a dark shelf. Tap to edit the other set; the "
+                .. "shelf and KOReader's night mode are not changed."),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                CoverProgress.setEditSlot(_isNight() and "light" or "dark")
                 if touchmenu_instance and touchmenu_instance.updateItems then
                     touchmenu_instance:updateItems()
                 end
             end,
+            separator = true,
+        },
+        {
+            -- The text colour itself. The palette has carried an `ink` entry
+            -- since the dark shelf theme shipped -- a dark look on a device
+            -- that is NOT inverting needs white PAINT, and only a palette
+            -- entry can be flipped -- but nothing ever exposed it.
+            --
+            -- Its default is stored black in BOTH modes and needs no special
+            -- case here: a night frame inverts, so black paint displays white.
+            -- The "% black on screen" the picker speaks in already accounts
+            -- for that, which is why the default comes from the same helper
+            -- the value does rather than from a number written twice.
+            text_func = function()
+                return _("Text ink") .. ": " .. valueLabel("ink")
+            end,
+            help_text = _("The color of the shelf's own text. Black by "
+                .. "default in the light theme and white in the dark one. "
+                .. "Covers, wallpaper and ornaments are pictures and are "
+                .. "never recolored."),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                pickColor("ink_color", "ink", _byteToScreenPct(0x00),
+                    _("Text ink"), touchmenu_instance)
+            end,
+            hold_callback = function(touchmenu_instance)
+                deleteModeKey("ink_color")
+                markDirty()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+            separator = true,
         },
         {
             text_func = function()
@@ -1535,7 +3131,7 @@ function Settings:_colorsSubItems()
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 pickColor("progress_fill", "fill", 75,
-                    _("Progress bar (% black)"), touchmenu_instance)
+                    _("Progress bar"), touchmenu_instance)
             end,
             hold_callback = function(touchmenu_instance)
                 deleteModeKey("progress_fill")
@@ -1550,13 +3146,14 @@ function Settings:_colorsSubItems()
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 pickColor("progress_track", "track", 25,
-                    _("Progress bar track (% black)"), touchmenu_instance)
+                    _("Progress bar track"), touchmenu_instance)
             end,
             hold_callback = function(touchmenu_instance)
                 deleteModeKey("progress_track")
                 markDirty()
                 if touchmenu_instance then touchmenu_instance:updateItems() end
             end,
+            separator = true,   -- end of the progress band
         },
         {
             text_func = function()
@@ -1565,7 +3162,7 @@ function Settings:_colorsSubItems()
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 pickColor("bookmark_color", "bookmark", 75,
-                    _("Bookmark color (% black)"), touchmenu_instance)
+                    _("Bookmark color"), touchmenu_instance)
             end,
             hold_callback = function(touchmenu_instance)
                 deleteModeKey("bookmark_color")
@@ -1581,7 +3178,7 @@ function Settings:_colorsSubItems()
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 pickColor("complete_bookmark_color", "complete_bookmark", 0,
-                    _("Finished bookmark color (% black)"), touchmenu_instance)
+                    _("Finished bookmark color"), touchmenu_instance)
             end,
             hold_callback = function(touchmenu_instance)
                 deleteModeKey("complete_bookmark_color")
@@ -1590,73 +3187,127 @@ function Settings:_colorsSubItems()
             end,
         },
         {
-            -- Edits the colour for whichever favourite icon is active, so
-            -- switching Heart/Star in Cover display points this entry (label,
-            -- value, picker, reset) at that icon's own colour key.
+            -- Edits the colour for whichever corner badge is active, so
+            -- switching Heart/Star/Stars in Cover display points this entry
+            -- (label, value, picker, reset) at that badge's own colour key;
+            -- the rating stars share the favourite star's.
             text_func = function()
-                local is_heart = require("lib/bookshelf_cover_progress").favoriteIcon() == "heart"
-                local label   = is_heart and _("Favourite heart color") or _("Favourite star color")
+                local is_heart = require("lib/bookshelf_cover_progress").badgeMode() == "heart"
+                local label   = is_heart and _("Favorite heart color") or _("Favorite star color")
                 return label .. ": " .. valueLabel(is_heart and "favorite_heart" or "favorite_star")
             end,
             keep_menu_open = true,
             callback = function(touchmenu_instance)
-                local is_heart = require("lib/bookshelf_cover_progress").favoriteIcon() == "heart"
+                local is_heart = require("lib/bookshelf_cover_progress").badgeMode() == "heart"
                 if is_heart then
                     pickColor("favorite_heart_color", "favorite_heart", 15,
-                        _("Favourite heart color (% black)"), touchmenu_instance)
+                        _("Favorite heart color"), touchmenu_instance)
                 else
                     pickColor("favorite_star_color", "favorite_star", 15,
-                        _("Favourite star color (% black)"), touchmenu_instance)
+                        _("Favorite star color"), touchmenu_instance)
                 end
             end,
             hold_callback = function(touchmenu_instance)
-                local is_heart = require("lib/bookshelf_cover_progress").favoriteIcon() == "heart"
+                local is_heart = require("lib/bookshelf_cover_progress").badgeMode() == "heart"
                 deleteModeKey(is_heart and "favorite_heart_color" or "favorite_star_color")
                 markDirty()
                 if touchmenu_instance then touchmenu_instance:updateItems() end
             end,
+            separator = true,   -- end of the marks on a cover band
+        },
+        {
+            -- The rating stars (issue 594): the top panel's star row, and
+            -- the star rows the rating tokens write into the panel's text
+            -- and into list rows.
+            text_func = function()
+                return _("Rating stars") .. ": " .. valueLabel("rating_star")
+            end,
+            help_text = _("The rating stars in the top panel and in list "
+                .. "rows. Left unset they follow the text color. Long-press "
+                .. "to clear."),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                pickColor("rating_star_color", "rating_star", 100,
+                    _("Rating stars"), touchmenu_instance)
+            end,
+            hold_callback = function(touchmenu_instance)
+                deleteModeKey("rating_star_color")
+                markDirty()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+            separator = true,
         },
         {
             text_func = function()
-                return _("Badge foreground") .. ": " .. valueLabel("badge_fg")
+                return T(_("%1: %2 on %3"), _("Badge colors"),
+                    valueLabel("badge_fg"), valueLabel("badge_bg"))
             end,
+            help_text = _("The page-count badge on a cover: its background and "
+                .. "its text. Long-press to clear."),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
-                pickColor("badge_fg", "badge_fg", 100,
-                    _("Badge foreground (% black)"), touchmenu_instance)
+                self:_pickColorPair({
+                    bg = { raw_key = "badge_bg", field = "badge_bg", default_pct = 0 },
+                    fg = { raw_key = "badge_fg", field = "badge_fg", default_pct = 100 },
+                    sample = "3/12",
+                    start = "bg",
+                }, _("Badge colors"), touchmenu_instance, markDirty)
             end,
             hold_callback = function(touchmenu_instance)
+                deleteModeKey("badge_bg")
                 deleteModeKey("badge_fg")
                 markDirty()
                 if touchmenu_instance then touchmenu_instance:updateItems() end
             end,
+            separator = true,   -- end of the page-count badge band
         },
+        panel_rows[1],
         {
             text_func = function()
-                return _("Badge background") .. ": " .. valueLabel("badge_bg")
+                return _("Module background") .. ": " .. valueLabel("module_bg")
             end,
+            help_text = _("The card behind each module. Kept solid: the "
+                .. "text inside a module draws its own opaque background, so a "
+                .. "see-through card shows a box behind every line."),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
-                pickColor("badge_bg", "badge_bg", 0,
-                    _("Badge background (% black)"), touchmenu_instance)
+                pickColor("module_bg", "module_bg", 0,
+                    _("Module background"), touchmenu_instance)
             end,
             hold_callback = function(touchmenu_instance)
-                deleteModeKey("badge_bg")
+                deleteModeKey("module_bg")
                 markDirty()
                 if touchmenu_instance then touchmenu_instance:updateItems() end
             end,
+        },
+        {
+            text_func = function()
+                return _("Module border") .. ": " .. valueLabel("module_border")
+            end,
+            help_text = _("The thin line around each module card. Left "
+                .. "unset it follows the text color. Long-press to clear."),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                pickColor("module_border", "module_border", 100,
+                    _("Module border"), touchmenu_instance)
+            end,
+            hold_callback = function(touchmenu_instance)
+                deleteModeKey("module_border")
+                markDirty()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+            separator = true,   -- end of the micro-modules band
         },
         {
             text_func = function()
                 return _("Border color") .. ": " .. valueLabel("border")
             end,
-            help_text = _("Color of the book cover frame border + pill"
-                .. " badge / page-count badge borders. Badge foreground"
-                .. " is now just badge text. Default black."),
+            help_text = _("The frame around covers and the border of"
+                .. " badges. Default black."),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 pickColor("border_color", "border", 100,
-                    _("Border color (% black)"), touchmenu_instance)
+                    _("Border color"), touchmenu_instance)
             end,
             hold_callback = function(touchmenu_instance)
                 deleteModeKey("border_color")
@@ -1666,131 +3317,181 @@ function Settings:_colorsSubItems()
         },
         {
             text_func = function()
-                return _("Folder overlay background") .. ": " .. valueLabel("folder_bg")
+                return _("Selection outline color") .. ": " .. valueLabel("selection")
             end,
+            help_text = _("Color of the ring drawn around the selected book"
+                .. " or the one you are currently reading. Default black."),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
-                pickColor("folder_overlay_bg", "folder_bg", 20,
-                    _("Folder overlay background (% black)"), touchmenu_instance)
+                pickColor("selection_color", "selection", 100,
+                    _("Selection outline color"), touchmenu_instance)
             end,
             hold_callback = function(touchmenu_instance)
-                deleteModeKey("folder_overlay_bg")
+                deleteModeKey("selection_color")
                 markDirty()
                 if touchmenu_instance then touchmenu_instance:updateItems() end
             end,
         },
         {
             text_func = function()
-                return _("Folder text color") .. ": " .. valueLabel("folder_fg")
+                return _("Cover shadow color") .. ": " .. valueLabel("card_shadow")
             end,
-            help_text = _("Color of the label text inside folder / series"
-                .. " / author / genre / tag cards. The cardboard outline"
-                .. " around the card itself follows the Border color"
-                .. " setting above."),
+            help_text = _("Color of the drop shadow behind book covers and"
+                .. " folder cards. Has no effect where the shadow is switched"
+                .. " off. Default mid gray, and darker in night mode."),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
-                pickColor("folder_overlay_fg", "folder_fg", 100,
-                    _("Folder text color (% black)"), touchmenu_instance)
+                pickColor("card_shadow_color", "card_shadow", 50,
+                    _("Cover shadow color"), touchmenu_instance)
             end,
             hold_callback = function(touchmenu_instance)
+                deleteModeKey("card_shadow_color")
+                markDirty()
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+            separator = true,   -- end of the covers band
+        },
+        {
+            text_func = function()
+                return T(_("%1: %2 on %3"), _("Folder label colors"),
+                    valueLabel("folder_fg"), valueLabel("folder_bg"))
+            end,
+            help_text = _("The label inside folder / series / author / genre / "
+                .. "tag cards: its background and its text. The cardboard "
+                .. "outline around the card itself follows the Border color "
+                .. "setting above. Long-press to clear."),
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                self:_pickColorPair({
+                    bg = { raw_key = "folder_overlay_bg", field = "folder_bg", default_pct = 20,
+                           default_hex = self:_defaultHexOnColour("folder_bg") },
+                    fg = { raw_key = "folder_overlay_fg", field = "folder_fg", default_pct = 100,
+                           default_hex = self:_defaultHexOnColour("folder_fg") },
+                    sample = _("Folder"),
+                    start = "bg",
+                }, _("Folder label colors"), touchmenu_instance, markDirty)
+            end,
+            hold_callback = function(touchmenu_instance)
+                deleteModeKey("folder_overlay_bg")
                 deleteModeKey("folder_overlay_fg")
                 markDirty()
                 if touchmenu_instance then touchmenu_instance:updateItems() end
             end,
+            separator = true,   -- end of the folder and series cards band
         },
         {
+            -- Transparent is one of its choices, in the picker beside the
+            -- colours (a tile; a button in the greyscale dialog), not a row
+            -- of its own (maintainer, 2026-10-09: the row put Colors on a
+            -- third page). It is the bar left out so the wallpaper shows
+            -- through, a part of the theme like the colour.
             text_func = function()
-                return _("Selected chip fill") .. ": " .. valueLabel("chip_selected_bg")
+                if transparentBar() then
+                    return _("Shelf menu background") .. ": " .. _("Transparent")
+                end
+                return _("Shelf menu background") .. ": " .. valueLabel("chrome_bg")
             end,
-            help_text = _("Fill behind the selected chip in the chip bar."
-                .. " Left unset, the selected chip is drawn by inverting the"
-                .. " chip -- the fastest path and identical on every device."
-                .. " Setting a color paints it instead. Long-press to clear."),
+            help_text = _("The bar behind the shelf menu. White by day and "
+                .. "black at night unless you change it; Transparent leaves "
+                .. "it out, so the wallpaper shows through (the selected shelf "
+                .. "keeps its fill). The panels have their own color."),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
-                pickColor("chip_selected_bg", "chip_selected_bg", 100,
-                    _("Selected chip fill (% black)"), touchmenu_instance,
-                    refreshChipBar, chipBarAnchor)
+                local TP = require("lib/bookshelf_theme_pack")
+                local was = TP.partSnapshot(TRANSPARENT_KEY)
+                local function off() if transparentBar() then TP.partSave(TRANSPARENT_KEY, false) end end
+                pickColor("chrome_bg", "chrome_bg", 0,
+                    _("Shelf menu background"), touchmenu_instance,
+                    nil, nil, {
+                        -- A colour, or Default, brings the bar back.
+                        on_colour = off,
+                        on_default = off,
+                        revert = function() TP.partRestore(TRANSPARENT_KEY, was) end,
+                        special_tile = {
+                            label = _("Transparent"),
+                            selected = transparentBar(),
+                            on_tap = function()
+                                TP.partSave(TRANSPARENT_KEY, true)
+                                markDirty()
+                                if touchmenu_instance then touchmenu_instance:updateItems() end
+                            end,
+                        },
+                    })
             end,
             hold_callback = function(touchmenu_instance)
-                deleteModeKey("chip_selected_bg")
-                refreshChipBar()
+                deleteModeKey("chrome_bg")
+                require("lib/bookshelf_theme_pack").partDelete(TRANSPARENT_KEY)
+                markDirty()
                 if touchmenu_instance then touchmenu_instance:updateItems() end
             end,
         },
         {
             text_func = function()
-                return _("Selected chip text") .. ": " .. valueLabel("chip_selected_fg")
+                return T(_("%1: %2 on %3"), _("Selected shelf colors"),
+                    valueLabel("chip_selected_fg"), valueLabel("chip_selected_bg"))
             end,
-            help_text = _("Label color on the selected chip. Defaults to"
-                .. " paper white over the fill. Long-press to clear."),
+            help_text = _("The selected shelf in the shelf menu: its fill and "
+                .. "its label. Left unset, the selected shelf is drawn by "
+                .. "inverting it, the fastest path and identical on every "
+                .. "device; setting a color paints it instead. The label "
+                .. "defaults to paper white over the fill. Long-press to clear."),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
-                pickColor("chip_selected_fg", "chip_selected_fg", 0,
-                    _("Selected chip text (% black)"), touchmenu_instance,
+                self:_pickColorPair({
+                    bg = { raw_key = "chip_selected_bg", field = "chip_selected_bg", default_pct = 100,
+                           default_hex = self:_defaultHexOnColour("chip_selected_bg") },
+                    fg = { raw_key = "chip_selected_fg", field = "chip_selected_fg", default_pct = 0,
+                           default_hex = self:_defaultHexOnColour("chip_selected_fg") },
+                    sample = _("Shelf"),
+                    start = "bg",
+                }, _("Selected shelf colors"), touchmenu_instance,
                     refreshChipBar, chipBarAnchor)
             end,
             hold_callback = function(touchmenu_instance)
+                deleteModeKey("chip_selected_bg")
                 deleteModeKey("chip_selected_fg")
                 refreshChipBar()
                 if touchmenu_instance then touchmenu_instance:updateItems() end
             end,
         },
-        {
-            text = _("Reset to default colors"),
-            separator = true,
-            keep_menu_open = true,
-            callback = function(touchmenu_instance)
-                -- MUST list every key a row in this menu can write, or Reset
-                -- silently leaves that colour set (the chip pair was missed when
-                -- it was added, #294). _test_settings_font_scale.lua compares this
-                -- list against the pickColor call sites to keep them in step.
-                local keys = {
-                    "progress_fill", "progress_track",
-                    "bookmark_color", "complete_bookmark_color",
-                    "favorite_star_color", "favorite_heart_color",
-                    "badge_fg", "badge_bg", "border_color",
-                    "folder_overlay_bg", "folder_overlay_fg",
-                    "chip_selected_bg", "chip_selected_fg",
-                }
-                -- Clear both day AND night variants so "Reset" lives up
-                -- to its name regardless of which mode the menu is in.
-                for _i, k in ipairs(keys) do
-                    BookshelfSettings.delete(k)
-                    BookshelfSettings.delete(k .. "_night")
-                end
-                markDirty()
-                if touchmenu_instance then touchmenu_instance:updateItems() end
-            end,
-        },
     }
+    return items
 end
 
--- Nudge dialog for the cover-badge font scale (series #, stack count,
--- page count, completed-tick). Same shape as _pickFontScale /
--- _pickChipFontScale; +5/+10 steps so the small badge changes by a
--- noticeable amount per tap without overshooting.
-function Settings:_pickCoverBadgeFontScale(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local key = "cover_badge_font_scale"
-    local original = BookshelfSettings.read(key, 100)
-
-    -- Hide the TouchMenu sitting behind the nudge so the user can see
-    -- the live preview update on every tap (the menu would otherwise
-    -- obscure the badge / shelf / hero being scaled). restoreMenu is
-    -- called from close() on Cancel and Apply so the next "Tap to
-    -- nudge a different font" lands on the menu they came from.
-    -- Reused pattern: see showNudgeDialog (~line 1230) and
-    -- Bookshelf:hideMenu in main.lua. (#60 follow-up.)
+-- _nudgePage(touchmenu_instance, spec) -- a size nudge, as a slim page low on
+-- the screen (STYLE.md): a slider (tap or drag the track, - and + step by
+-- spec.fine, -10 and +10 either side, Default ticked under it), Cancel |
+-- Default | Done. Every change saves and previews behind the page; Cancel,
+-- the X and Back put back the value it opened with.
+--
+--   spec.key, spec.default, spec.min, spec.max, spec.fine, spec.big
+--   spec.unit     "%" (a scale: "120% of the normal size") or " dp"
+--   spec.title    the page's title
+--   spec.anchor   where to open it (the chip bar's nudge opens below the bar
+--                 it resizes); centred when nil
+--   spec.preview  called after each change, to show it (a rebuild of the
+--                 shelf unless spec.no_shelf)
+--   spec.on_done  called on every way out, after the menu is back (closing
+--                 a preview it opened)
+--
+-- The TouchMenu behind is hidden while the page is up so the live preview is
+-- not covered (restored on every way out, so the next tap lands on the menu
+-- the reader came from; see Bookshelf:hideMenu in main.lua, #60). A tap
+-- outside is Done (on_tap_outside); the X and Back put the value back.
+function Settings:_nudgePage(touchmenu_instance, spec)
+    local key, default = spec.key, spec.default or 100
+    local original = BookshelfSettings.read(key, default)
     local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-
-    local function getValue() return BookshelfSettings.read(key, 100) end
-    local function setValue(v)
-        v = math.max(50, math.min(200, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function rebuild()
-        if self._bw and self._bw._rebuild then
+    local function getValue() return BookshelfSettings.read(key, default) end
+    local dialog
+    -- The preview behind waits for the taps to pause and is drawn once: one
+    -- rebuild per tap queued rapid taps behind it (maintainer, PW5). The
+    -- page shows the new value at once.
+    local pending = false
+    local function apply()
+        pending = false
+        if spec.preview then spec.preview() end
+        if not spec.no_shelf and self._bw and self._bw._rebuild then
             self._bw:_rebuild()
             UIManager:setDirty(self._bw, "ui")
         end
@@ -1798,47 +3499,94 @@ function Settings:_pickCoverBadgeFontScale(touchmenu_instance)
             touchmenu_instance:updateItems()
         end
     end
-
-    local dialog
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        rebuild()
-        Focus.reinitLocked(dialog)
+    local function flush()
+        if pending then
+            UIManager:unschedule(apply)
+            apply()
+        end
     end
-    local function close() UIManager:close(dialog); restoreMenu() end
-    local function revert() setValue(original); rebuild() end
-
-    dialog = ButtonDialog:new{
-        -- dismissable=false + movable.ges_events wipe below: the nudge
-        -- workflow is "tap +/- repeatedly, then tap Apply / Cancel /
-        -- Default to close". Default ButtonDialog UX has rapid taps
-        -- fall through to the modal background and dismiss mid-edit,
-        -- and any long-press on a button propagates as a
-        -- MovableContainer hold-release that toggles the dialog to
-        -- 70% alpha. Both surprise in a nudge context; lock the
-        -- dialog to its own three close buttons.
-        dismissable = false,
-        title = _("Cover badge size"),
-        buttons = {
-            {
-                { text = "-10", callback = function() nudge(-10) end },
-                { text = "-5",  callback = function() nudge(-5)  end },
-                { text_func = function() return tostring(getValue()) .. "%" end,
-                  enabled = false },
-                { text = "+5",  callback = function() nudge(5)   end },
-                { text = "+10", callback = function() nudge(10)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(100); rebuild(); Focus.reinitLocked(dialog) end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
+    -- Each step in memory (saveDeferred); written once as the page closes
+    -- (keep): save() rewrites the whole settings file, ~130 ms a step on a
+    -- PW5.
+    local function setValue(v)
+        v = math.max(spec.min or 50, math.min(spec.max or 200, v))
+        if v == getValue() then return end
+        BookshelfSettings.saveDeferred(key, v)
+        pending = true
+        UIManager:unschedule(apply)
+        UIManager:scheduleIn(0.35, apply)
+        if dialog then dialog:refresh() end
+    end
+    local function show(v) return tostring(v) .. (spec.unit or "%") end
+    -- Written only when it moved: Cancel, or Done on the value it opened
+    -- on, has nothing to write (a whole-file write, ~130 ms on a PW5).
+    local function keep()
+        if getValue() ~= original then BookshelfSettings.save(key, getValue()) end
+    end
+    local function done(revert)
+        if revert then setValue(original) end
+        keep()
+        flush()
+        UIManager:close(dialog)
+        restoreMenu()
+        if spec.on_done then spec.on_done() end
+    end
+    local function page()
+        return { blocks = {
+            { type = "slider", value = getValue(), min = spec.min or 50,
+              max = spec.max or 200, step = spec.fine or 5, default = default,
+              big = spec.big or 10, format = show, on_change = setValue,
+              -- In the title instead, for a tighter panel (maintainer).
+              no_value = true },
+        } }
+    end
+    -- A slim panel low on the screen (the chip bar's opens under the bar),
+    -- so the preview behind stays in sight (maintainer: a slider).
+    dialog = require("lib/bookshelf_page_dialog").show{
+        title = function() return spec.title .. ": " .. show(getValue()) end,
+        page = page,
+        anchor = spec.anchor,
+        at_bottom = true,
+        -- A tap outside is Done: the shelf can be paged behind the page to
+        -- judge the change, and the value stays (maintainer). The rapid
+        -- steps that fell through and closed it were the stock dialog's.
+        on_tap_outside = function() done(false) end,
+        footer = {
+            { text = _("Cancel"), callback = function() done(true) end },
+            -- Default stays in the footer (maintainer), greyed at the default.
+            { text = _("Default"), enabled_func = function() return getValue() ~= default end,
+              callback = function() setValue(default) end },
+            { text = _("Done"), primary = true, callback = function() done(false) end },
         },
-        tap_close_callback = revert,
+        -- The X and Back: closed already; put the value back.
+        on_close = function()
+            setValue(original)
+            keep()
+            flush()
+            restoreMenu()
+            if spec.on_done then spec.on_done() end
+        end,
     }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+end
+
+-- _showScaleNudge(touchmenu_instance, spec) -- a percentage scale's nudge:
+-- spec.key (default 100, 50..spec.max), spec.fine, spec.title, spec.anchor,
+-- spec.preview, through _nudgePage.
+function Settings:_showScaleNudge(touchmenu_instance, spec)
+    self:_nudgePage(touchmenu_instance, {
+        key = spec.key, default = 100, min = 50, max = spec.max or 200,
+        fine = spec.fine or 5, unit = "%",
+        title = spec.title, anchor = spec.anchor, preview = spec.preview,
+    })
+end
+
+-- The cover-badge font scale's size page (series #, stack count, page
+-- count, completed-tick), through _showScaleNudge; +5/+10 steps so the small
+-- badge changes by a noticeable amount per tap without overshooting.
+function Settings:_pickCoverBadgeFontScale(touchmenu_instance)
+    self:_showScaleNudge(touchmenu_instance, {
+        key = "cover_badge_font_scale", title = _("Cover badge size"), max = 200, fine = 5,
+    })
 end
 
 -- ---------------------------------------------------------------------------
@@ -1863,14 +3611,24 @@ function Settings:_settingsSubItems()
     items[#items + 1] = self:_heroSubItems({ "status" })[1]
     items[#items].enabled_func = function() return self._bw ~= nil end
     items[#items + 1] = {
-        text                = _("Edit book detail view"),
-        help_text = _("The lines of book information shown in the hero area:"
+        text                = _("Edit top panel content"),
+        help_text = _("The lines of book information shown in the top panel:"
             .. " title, author, rating, metadata, description, tags and"
             .. " progress. Tap a line to edit its template; hold to toggle"
             .. " it. The status line at the top has its own entry."),
         enabled_func        = function() return self._bw ~= nil end,
         sub_item_table_func = function()
-            return self:_heroSubItems()
+            -- How the rows work, where it reads without a tap: a row's
+            -- long-press is its on/off switch, so no row can show help text.
+            local rows = {
+                {
+                    text = _("Tap a line for its options, long-press to turn it on or off."),
+                    enabled = false,
+                    separator = true,
+                },
+            }
+            for _i, row in ipairs(self:_heroSubItems()) do rows[#rows + 1] = row end
+            return rows
         end,
     }
     -- ("Show text below covers" lives in the Cover display submenu since 4.0:
@@ -1898,12 +3656,10 @@ function Settings:_settingsSubItems()
             return self:_textSizeSubItems()
         end,
     }
-    items[#items + 1] = {
-        text                = _("Colors"),
-        sub_item_table_func = function()
-            return self:_colorsSubItems()
-        end,
-    }
+    -- Colors and Wallpaper both left this menu for the top-level Theme menu
+    -- (bookshelf_theme_menu.items): the theme, the background and the
+    -- accents are only ever set together, and being three levels apart made
+    -- them read as unrelated.
     -- Bookshelf UI font: promoted here from Advanced to sit with the other
     -- appearance settings.
     items[#items + 1] = {
@@ -1911,37 +3667,54 @@ function Settings:_settingsSubItems()
             local Fonts = require("lib/bookshelf_fonts")
             local f = Fonts.getUIFontFace()
             local label = _("Follow KOReader")
-            if f then label = f:gsub("^.*/", ""):gsub("%.%w+$", "") end  -- basename, no extension
+            if f then label = Fonts.displayName(f) end
             return T(_("Bookshelf UI font: %1"), label)
         end,
-        help_text = _("The font Bookshelf uses for its own UI text (chips, "
+        help_text = _("The font Bookshelf uses for its own UI text (shelf names, "
             .. "labels, metadata). Pick any installed font (same picker as the "
-            .. "hero card); '(Default)' follows your KOReader UI font. The hero "
-            .. "title and author have their own fonts in the hero card editor."),
+            .. "top panel); '(Default)' follows your KOReader UI font. The "
+            .. "title and author have their own fonts in the book detail editor."),
         keep_menu_open = true,
         callback = function(touchmenu_instance) self:_pickBookshelfUIFont(touchmenu_instance) end,
     }
+    -- Image contrast: a boost for the covers, spines and ornaments, and the
+    -- wallpaper's own contrast and brightness. Each is applied once to a
+    -- picture already decoded and kept, never per paint
+    -- (lib/bookshelf_image_contrast).
+    items[#items + 1] = {
+        text = _("Image contrast"),
+        help_text = _("Covers and ornaments contrast boost deepens the shadows and mid-tones of covers, spines and ornaments, which can help on a screen with few greys. Wallpaper contrast and brightness adjust the wallpaper, quieter or bolder; at 0% each shows the picture as it is."),
+        sub_item_table_func = function()
+            local rows = { self:_imageContrastRow("boost") }
+            for _i, r in ipairs(self:_wallpaperAdjustRows()) do rows[#rows + 1] = r end
+            return rows
+        end,
+    }
+    -- The extra wallpaper folder went to Theme > Wallpaper (2026-10-16): as a
+    -- twelfth row here it pushed Library & search onto a second page of
+    -- KOReader's 10-row menu.
     items[#items].separator = true  -- end appearance band
 
     -- ── surfaces band: micro-module placement + the start menu ──
-    -- Micro-module placement: three INDEPENDENT surfaces (start menu / hero /
-    -- full-screen button), each a checkbox, so any combination can run at once.
-    -- Turning all three off is the kill switch (microAnyEnabled() false).
+    -- Micro-module placement: four INDEPENDENT surfaces (start menu / hero /
+    -- full-screen button / on the shelf), each a checkbox, so any combination
+    -- can run at once. Turning all four off is the kill switch
+    -- (microAnyEnabled() false).
     -- ("Hero area starts with" - which the hero checkbox governs - lives in
     -- Behavior since 4.0.)
     items[#items + 1] = {
         text_func = function()
             if not BookshelfSettings.microAnyEnabled() then
-                return _("Micro modules") .. ": " .. _("Off")
+                return _("Modules") .. ": " .. _("Off")
             end
-            return _("Micro modules")
+            return _("Modules")
         end,
-        help_text = _("Where micro-modules appear. Each surface is independent:"
-            .. " In start menu shows module cards in the start-menu launcher; In"
-            .. " hero area gives a chip that swaps the hero card for the grid;"
-            .. " Full-screen button adds a footer button opening a full-screen"
-            .. " grid. The hero and full-screen surfaces keep their own module"
-            .. " lists. Turn all three off to disable micro-modules entirely."),
+        help_text = _("Where modules appear, each on its own."
+            .. " In the start menu: cards in the start menu."
+            .. " In the top panel: a shelf menu entry that swaps the book for modules."
+            .. " Full-screen button: a footer button that opens a full screen of modules."
+            .. " On the shelf: modules among a shelf's books (off, the books take their space back)."
+            .. " Turn all four off to hide modules everywhere."),
         sub_item_table_func = function()
             -- Flip one surface. Snapshot the current (possibly still
             -- legacy-derived) state of all three and persist them explicitly, so
@@ -1988,9 +3761,25 @@ function Settings:_settingsSubItems()
                 }
             end
             return {
-                row("start_menu", _("In start menu"),     BookshelfSettings.microInStartMenu),
-                row("hero",       _("In hero area"),       BookshelfSettings.microInHero),
+                row("start_menu", _("In the start menu"), BookshelfSettings.microInStartMenu),
+                row("hero",       _("In the top panel"),       BookshelfSettings.microInHero),
                 row("fullscreen", _("Full-screen button"), BookshelfSettings.microFullscreenButton),
+                -- Its own key, not part of the three-way snapshot above: it
+                -- was never derived from the legacy placement.
+                {
+                    text           = _("On the shelf"),
+                    checked_func   = BookshelfSettings.microOnShelf,
+                    keep_menu_open = true,
+                    callback       = function(tmi)
+                        BookshelfSettings.save("micro_on_shelf", not BookshelfSettings.microOnShelf())
+                        BookshelfSettings.flush()
+                        if self._bw and self._bw._rebuild then
+                            self._bw:_rebuild()
+                            UIManager:setDirty(self._bw, "ui")
+                        end
+                        if tmi and tmi.updateItems then tmi:updateItems() end
+                    end,
+                },
             }
         end,
     }
@@ -2013,6 +3802,14 @@ function Settings:_settingsSubItems()
         text                = _("Library & search"),
         sub_item_table_func = function()
             return self:_librarySubItems()
+        end,
+    }
+    -- MangaDex: a source most readers will not use, so a row in Settings
+    -- rather than one in Bookshelf's own menu (maintainer).
+    items[#items + 1] = {
+        text                = _("MangaDex"),
+        sub_item_table_func = function()
+            return require("lib/bookshelf_mangadex_ui").menuItems()
         end,
     }
     items[#items + 1] = {
@@ -2060,84 +3857,30 @@ function Settings:_hardcoverSubItems()
 
     -- Bulk auto-link: scan the whole library and link any book that carries
     -- an embedded ISBN / Hardcover id -- the single-book "Auto link" applied
-    -- across the library. Throttled to ~1 request/second to stay under
-    -- Hardcover's 60/min API limit; shows cancellable progress.
-    -- Shared driver for the long Hardcover scans (auto-link, refresh). Runs one
-    -- item per scheduler tick so the UI event loop keeps running between books:
-    -- the progress message stays tappable (cancel works) and nothing freezes,
-    -- unlike a blocking loop. Network items are paced by `rate` to respect
-    -- Hardcover's ~60/min limit; cheap items just yield a tick.
-    --   opts.items     array to walk
-    --   opts.rate      seconds between network ticks (default 1.2)
-    --   opts.step(item, st) -> did_network   (mutates st counters)
-    --   opts.progress(st, total) -> string   progress message text
-    --   opts.summary(st, total)  -> string   final message text
-    --   opts.on_finish(st)        optional, before the summary shows
-    local function runPacedScan(opts)
-        local InfoMessage = require("ui/widget/infomessage")
-        local items = opts.items
-        local total = #items
-        local rate  = opts.rate or 1.2
-        local st = { i = 0, cancelled = false }
-        -- Ignore taps briefly after start: the tap that launched the scan can
-        -- bleed onto the freshly-shown progress message and cancel it instantly.
-        local armed = false
-        UIManager:scheduleIn(0.6, function() armed = true end)
-        local info
-        -- InfoMessage:onCloseWidget fires dismiss_callback on ANY close, incl.
-        -- our own close when swapping in an updated message. Detach before a
-        -- programmatic close so only a genuine user dismissal counts as cancel.
-        local function closeInfo()
-            if info then
-                info.dismiss_callback = nil
-                UIManager:close(info)
-                info = nil
-            end
-        end
-        local function refresh()
-            closeInfo()
-            info = InfoMessage:new{
-                text = opts.progress(st, total),
-                dismiss_callback = function()
-                    if armed then st.cancelled = true end
-                end,
-            }
-            UIManager:show(info)
-        end
-        local function finish()
-            closeInfo()
-            if opts.on_finish then opts.on_finish(st) end
-            -- summary is optional: callers that present their own completion UI
-            -- (e.g. the auto-link HTML report) omit it.
-            if opts.summary then
-                UIManager:show(InfoMessage:new{ text = opts.summary(st, total) })
-            end
-        end
-        local step
-        step = function()
-            if st.cancelled or st.i >= total then return finish() end
-            st.i = st.i + 1
-            local did_network = opts.step(items[st.i], st)
-            if did_network or st.i % 10 == 0 or st.i == total then refresh() end
-            if did_network then
-                UIManager:scheduleIn(rate, step)
-            else
-                UIManager:nextTick(step)
-            end
-        end
-        refresh()
-        UIManager:nextTick(step)
-    end
-
+    -- across the library. Paced to stay under Hardcover's 60/min API
+    -- limit; progress is in the shelf's status line, with Stop.
     local function autoLinkAll(touchmenu_instance)
         local ok_hc, Hardcover = pcall(require, "lib/bookshelf_hardcover")
         if not ok_hc or not Hardcover
                 or not (Hardcover.isAvailable and Hardcover.isAvailable()) then
-            notify(_("Hardcover plugin is not available"))
+            notify(_("Not connected to Hardcover"))
             return
         end
         local Repo = require("lib/bookshelf_book_repository")
         local filepaths = Repo.getAllFilepaths() or {}
+        -- Kindle library books are NOT on the filesystem walk (a .kfx is not in
+        -- SUPPORTED_EXT and they live outside home_dir), so a bulk auto-link
+        -- skipped every one of them -- even though linking a Kindle book
+        -- one at a time works fine. Deduped, since a converted file can land
+        -- inside home_dir and be walked as well as listed.
+        local seen = {}
+        for _i, fp in ipairs(filepaths) do seen[fp] = true end
+        for _i, fp in ipairs(Repo.librarySourceFilepaths() or {}) do
+            if not seen[fp] then
+                seen[fp] = true
+                filepaths[#filepaths + 1] = fp
+            end
+        end
         -- Pre-filter: drop already-linked books (cheap -- reads the link cache,
         -- no network), so only genuine candidates cost an API call.
         local candidates = {}
@@ -2154,17 +3897,8 @@ function Settings:_hardcoverSubItems()
 
         -- ~2 Hardcover calls per processed book (resolve/search, then fetch
         -- details), so pace at ~2.5s/book to stay under the ~60/min API limit.
-        local RATE = 2.5
+        local RATE = require("lib/bookshelf_hardcover_autolink").RATE
         local est_min = math.max(1, math.ceil(total * RATE / 60))
-
-        -- Display name for the report: prefer the book's title, fall back to a
-        -- de-extensioned filename.
-        local function nameFor(fp, meta)
-            if meta and type(meta.title) == "string" and meta.title ~= "" then
-                return meta.title
-            end
-            return (fp:match("([^/]+)$") or fp):gsub("%.[^%.]+$", "")
-        end
 
         local function showReport(st, best_guess)
             local ok_tok, Tokens = pcall(require, "lib/bookshelf_tokens")
@@ -2175,6 +3909,9 @@ function Settings:_hardcoverSubItems()
                 html_body = Tokens.autoLinkReportHtml{
                     best_guess = best_guess,
                     cancelled  = st.cancelled,
+                    why        = (st.rate_limited and _("Hardcover's request limit for today was reached. Run it again tomorrow to carry on."))
+                              or (st.gave_up and _("Stopped after three books in a row could not be looked up. Check the connection and run it again."))
+                              or nil,
                     linked     = st.linked_list or {},
                     nomatch    = st.nomatch_list or {},
                     no_id      = st.no_id or 0,
@@ -2185,86 +3922,22 @@ function Settings:_hardcoverSubItems()
             })
         end
 
+        -- The pass itself is lib/bookshelf_hardcover_autolink: progress in the
+        -- shelf's status line with Stop, the shelf usable while it runs.
         local function run(best_guess)
             if touchmenu_instance then UIManager:close(touchmenu_instance) end
-            runPacedScan{
-                items = candidates,
-                rate  = RATE,
-                step = function(fp, st)
-                    st.linked_list  = st.linked_list  or {}
-                    st.nomatch_list = st.nomatch_list or {}
-                    if best_guess then
-                        -- Needs title/author, so build the record first, then
-                        -- search Hardcover and score the hits.
-                        local meta = (Repo.buildBookMeta and Repo.buildBookMeta(fp))
-                                     or { filepath = fp }
-                        local ok_call, linked_ok, details =
-                            pcall(Hardcover.bestGuessLink, meta)
-                        if ok_call and linked_ok then
-                            st.linked = (st.linked or 0) + 1
-                            pcall(Hardcover.refreshBook, meta, {})
-                            local d = type(details) == "table" and details or {}
-                            local score
-                            if tonumber(d.title_score) and tonumber(d.author_score) then
-                                score = math.floor((d.title_score + d.author_score) / 2 + 0.5)
-                            end
-                            st.linked_list[#st.linked_list + 1] = {
-                                name = nameFor(fp, meta), matched = d.title,
-                                author = d.author, score = score,
-                            }
-                        elseif not ok_call
-                                or (details ~= "no_match"
-                                    and details ~= "no_confident_match") then
-                            -- An exception, a failed search or a failed link
-                            -- write is an ERROR, not a verdict about the book
-                            -- -- counting it as no-match buried real failures
-                            -- in the report (issue 310's second finding), and
-                            -- exact mode already made the distinction.
-                            st.errors = (st.errors or 0) + 1
-                        else
-                            st.no_match = (st.no_match or 0) + 1
-                            st.nomatch_list[#st.nomatch_list + 1] = { name = nameFor(fp, meta) }
-                        end
-                        return true
-                    end
-                    -- Exact: embedded ISBN / Hardcover id only.
-                    local book = { filepath = fp }
-                    local ids = Hardcover.getEmbeddedIdentifiers
-                                and Hardcover.getEmbeddedIdentifiers(book)
-                    if not ids then
-                        st.no_id = (st.no_id or 0) + 1
-                        return false  -- no network, next tick immediately
-                    end
-                    local ok_call, linked_ok, hc =
-                        pcall(Hardcover.linkFromEmbeddedIdentifiers, book)
-                    if not ok_call then
-                        st.errors = (st.errors or 0) + 1
-                    elseif linked_ok then
-                        st.linked = (st.linked or 0) + 1
-                        -- Fetch details + apply the cover/description decision
-                        -- now, so the book is fully populated in one pass.
-                        local meta = (Repo.buildBookMeta and Repo.buildBookMeta(fp))
-                                     or book
-                        pcall(Hardcover.refreshBook, meta, {})
-                        st.linked_list[#st.linked_list + 1] = {
-                            name = nameFor(fp, meta),
-                            matched = type(hc) == "table" and hc.title or nil,
-                        }
-                    else
-                        st.no_match = (st.no_match or 0) + 1
-                        st.nomatch_list[#st.nomatch_list + 1] = { name = nameFor(fp, book) }
-                    end
-                    return true
-                end,
-                progress = function(st, n)
-                    return T(_("Auto-linking from Hardcover…\n\n%1 / %2 checked  ·  %3 linked\n\n(tap to cancel)"),
-                             tostring(st.i), tostring(n), tostring(st.linked or 0))
-                end,
-                on_finish = function(st)
-                    if (st.linked or 0) > 0 then markDirty("hardcover-auto-link-all") end
-                    showReport(st, best_guess)
-                end,
-            }
+            -- Connected first (offers Wi-Fi when off): a pass started offline
+            -- gave up after three books with "could not be looked up".
+            Hardcover.whenOnline(function()
+                require("lib/bookshelf_hardcover_autolink").run{
+                    items      = candidates,
+                    best_guess = best_guess,
+                    on_finish  = function(st)
+                        if (st.linked or 0) > 0 then markDirty("hardcover-auto-link-all") end
+                        showReport(st, best_guess)
+                    end,
+                }
+            end)
         end
 
         -- Mode picker: exact (embedded id, fast) vs best guess (title/author
@@ -2272,7 +3945,7 @@ function Settings:_hardcoverSubItems()
         local ButtonDialog = require("ui/widget/buttondialog")
         local dialog
         dialog = ButtonDialog:new{
-            title = T(_("Auto-link %1 unlinked book(s)?\n\nContacts Hardcover (rate-limited), up to ~%2 min. Cancellable, with a report at the end."),
+            title = T(_("Auto-link %1 unlinked book(s)?\n\nContacts Hardcover (rate-limited), up to ~%2 min. Progress shows in the status line, with Stop, and a report follows."),
                       tostring(total), tostring(est_min)),
             title_align = "center",
             buttons = {
@@ -2290,10 +3963,26 @@ function Settings:_hardcoverSubItems()
                 }},
             },
         }
+        require("lib/bookshelf_gesture_zones").passSwipesOn(dialog)
         UIManager:show(dialog)
     end
 
     return {
+        {
+            -- Which plugin Hardcover is reached through, and how it is
+            -- signed in: a sign-in without an API key gets no reviews, and
+            -- the reader could not tell which they had.
+            text_func = function()
+                local ok_hc, Hardcover = pcall(require, "lib/bookshelf_hardcover")
+                local c = ok_hc and Hardcover and Hardcover.connection and Hardcover.connection() or nil
+                if not c then return _("Not connected to Hardcover") end
+                local how = (c.method == "oauth" and _("signed in, no API key"))
+                    or (c.method == "api_key" and _("API key"))
+                    or _("not signed in")
+                return T(_("Connected through %1 (%2)"), c.label, how)
+            end,
+            enabled_func = function() return false end,
+        },
         {
             text_func = function()
                 local ok_hc, Hardcover = pcall(require, "lib/bookshelf_hardcover")
@@ -2322,8 +4011,8 @@ function Settings:_hardcoverSubItems()
             end,
         },
         {
-            text = _("Show Hardcover ratings in hero"),
-            help_text = _("When enabled, the Hero rating row shows the cached public Hardcover rating instead of KOReader's local rating. Enabling this also turns on the Hero rating row. Normal Bookshelf rendering only reads the local cache."),
+            text = _("Show Hardcover ratings"),
+            help_text = _("When enabled, the rating row shows the cached public Hardcover rating instead of KOReader's local rating. Enabling this also turns on the rating row. Normal Bookshelf rendering only reads the local cache."),
             checked_func = function()
                 return BookshelfSettings.isTrue("hardcover_hero_rating")
             end,
@@ -2343,6 +4032,25 @@ function Settings:_hardcoverSubItems()
                     touchmenu_instance:updateItems()
                 end
                 markDirty("hardcover-rating-toggle")
+            end,
+        },
+        {
+            -- One stand-in for every place a rating is used (issue 538): the
+            -- cover's star rating, the Rating sort and the Ratings shelf.
+            -- Never the book menu's own stars, which stay the reader's.
+            text = _("Use Hardcover rating if no user rating"),
+            help_text = _("Books you have not rated yourself use their Hardcover rating instead: in star ratings on covers, the Rating sort and the Ratings shelf. Only for books linked to Hardcover, from ratings already fetched."),
+            checked_func = function()
+                return BookshelfSettings.isTrue("hardcover_rating_fallback")
+            end,
+            keep_menu_open = true,
+            callback = function()
+                BookshelfSettings.save("hardcover_rating_fallback",
+                    not BookshelfSettings.isTrue("hardcover_rating_fallback"))
+                -- Sorts and the Ratings shelf cache what they read.
+                local Repo = require("lib/bookshelf_book_repository")
+                if Repo.invalidateWalkCache then Repo.invalidateWalkCache() end
+                markDirty("hardcover-rating-fallback")
             end,
         },
         {
@@ -2381,7 +4089,7 @@ function Settings:_hardcoverSubItems()
                 local n = tonumber(BookshelfSettings.read("hardcover_max_genres")) or 5
                 return T(_("Hardcover genres used: %1"), tostring(n))
             end,
-            help_text = _("How many of a linked book's Hardcover genres to use -- for the tag pills and the genre chips/stacks -- when Use Hardcover metadata is on. 0 uses none."),
+            help_text = _("How many of a linked book's Hardcover genres to use -- for the tag pills and the genre shelves/stacks -- when Use Hardcover metadata is on. 0 uses none."),
             enabled_func = function()
                 return BookshelfSettings.isTrue("hardcover_use_metadata")
             end,
@@ -2391,7 +4099,7 @@ function Settings:_hardcoverSubItems()
                 local cur = tonumber(BookshelfSettings.read("hardcover_max_genres")) or 5
                 UIManager:show(SpinWidget:new{
                     title_text     = _("Hardcover genres used"),
-                    info_text      = _("How many of a book's Hardcover genres to use for tag pills and the genre chips/stacks."),
+                    info_text      = _("How many of a book's Hardcover genres to use for tag pills and the genre shelves/stacks."),
                     value          = cur,
                     value_min      = 0,
                     value_max      = 20,
@@ -2408,6 +4116,9 @@ function Settings:_hardcoverSubItems()
                 })
             end,
         },
+        -- Where the API key comes from, and Bookshelf's own
+        -- (lib/bookshelf_hardcover_key_ui).
+        require("lib/bookshelf_hardcover_key_ui").menuItem(function() markDirty("hardcover-key") end),
         {
             -- Maintenance lives one level down: refreshing cached data and
             -- clearing it are occasional housekeeping, not everyday settings.
@@ -2419,7 +4130,11 @@ function Settings:_hardcoverSubItems()
                     -- keeps the public ratings current as they drift on
                     -- Hardcover (one batched query, no per-book covers/text).
                     text = _("Refresh ratings only"),
-                    help_text = _("Fetch up-to-date public ratings and review counts for linked Hardcover books. Covers and descriptions are fetched when a book is linked, so this only updates the ratings."),
+                    enabled_func = function()
+                        local ok_hc, HC = pcall(require, "lib/bookshelf_hardcover")
+                        return (ok_hc and HC and HC.isAvailable and HC.isAvailable()) or false
+                    end,
+                    help_text = _("Fetch up-to-date public ratings and review counts for every linked book in one quick batched request -- seconds, even for a large library. Ratings drift daily; for the rarely-changing details (author, genres, series, description, pages) use Refresh linked book details instead."),
                     callback = function(touchmenu_instance)
                         if touchmenu_instance then
                             UIManager:close(touchmenu_instance)
@@ -2442,6 +4157,27 @@ function Settings:_hardcoverSubItems()
                                          tostring(stats.rated or 0),
                                          tostring(stats.linked or 0)), 4)
                             end)
+                        end)
+                    end,
+                },
+                {
+                    -- Full details re-fetch for every linked book: the path
+                    -- that heals stale cached enrichment in place (e.g. the
+                    -- pre-v5 author strings that included narrators and
+                    -- translators). Links untouched; one query per book,
+                    -- paced under Hardcover's rate limit.
+                    text = _("Refresh linked book details"),
+                    enabled_func = function()
+                        local ok_hc, HC = pcall(require, "lib/bookshelf_hardcover")
+                        return (ok_hc and HC and HC.isAvailable and HC.isAvailable()) or false
+                    end,
+                    help_text = _("Re-fetch the cached details (author, description, series, genres, page count, ratings) for every linked book, one rate-limited request per book -- minutes on a large library, cancellable. Use after an upgrade note asks for it, or when cached data looks stale; for just the ratings, Refresh ratings only is much faster."),
+                    callback = function(touchmenu_instance)
+                        if touchmenu_instance then
+                            UIManager:close(touchmenu_instance)
+                        end
+                        UIManager:nextTick(function()
+                            self._plugin:refreshHardcoverDetails()
                         end)
                     end,
                 },
@@ -2531,64 +4267,16 @@ function Settings:_hardcoverSubItems()
 end
 
 -- (The Expanded shelf submenu was dissolved in 4.0: its label mode moved
--- to Cover display as the unified "Show text below covers", and "Tap a book
--- in expanded shelf" lives in Settings > Behavior.)
--- Nudge dialog for the expanded-shelf label font scale. Same shape as
--- _pickFontScale; live preview kicks the live widget's _rebuild.
+-- to Cover display as the unified "Cover captions", and "Tap a book in
+-- expanded shelf" lives in Settings > Behavior.)
+-- Nudge dialog for the cover captions' font scale (the key keeps its
+-- expanded-shelf name). Titled for its Text size row, as the others are; it
+-- said "Full screen shelves" long after it sized every shelf's captions.
+-- Same shape as _pickFontScale; live preview kicks the live widget's _rebuild.
 function Settings:_pickExpandedShelfFontScale(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local key = "expanded_shelf_font_scale"
-    local original = BookshelfSettings.read(key, 100)
-    -- See _pickCoverBadgeFontScale for the hide+restore rationale.
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-
-    local function getValue() return BookshelfSettings.read(key, 100) end
-    local function setValue(v)
-        v = math.max(50, math.min(300, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function rebuild()
-        if self._bw and self._bw._rebuild then
-            self._bw:_rebuild()
-            UIManager:setDirty(self._bw, "ui")
-        end
-        if touchmenu_instance and touchmenu_instance.updateItems then
-            touchmenu_instance:updateItems()
-        end
-    end
-
-    local dialog
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        rebuild()
-        Focus.reinitLocked(dialog)
-    end
-    local function close() UIManager:close(dialog); restoreMenu() end
-    local function revert() setValue(original); rebuild() end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,  -- nudge-dialog lockdown; see _pickCoverBadgeFontScale
-        title = _("Expanded shelf font scale"),
-        buttons = {
-            {
-                { text = "-10", callback = function() nudge(-10) end },
-                { text = "-5",  callback = function() nudge(-5)  end },
-                { text_func = function() return tostring(getValue()) .. "%" end,
-                  enabled = false },
-                { text = "+5",  callback = function() nudge(5)   end },
-                { text = "+10", callback = function() nudge(10)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(100); rebuild(); Focus.reinitLocked(dialog) end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
-        },
-        tap_close_callback = revert,
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+    self:_showScaleNudge(touchmenu_instance, {
+        key = "expanded_shelf_font_scale", title = _("Cover captions font scale"), max = 300, fine = 5,
+    })
 end
 
 -- Factored out from main.lua so it can be referenced via the new Settings
@@ -2599,7 +4287,68 @@ function Settings:_performanceSubItems()
     local Screen = require("device").screen
     local items = {
         {
-            text = _("Instant book close (beta)"),
+            -- The shelf's depth is a band per column per slot, and it now
+            -- paints on a plain background as well as over a picture, so a
+            -- device with a slow blitter meets it on shelves that used to be
+            -- exempt. Off means flat spines, which is what every plain shelf
+            -- looked like before.
+            text = _("Disable spine mode shadows"),
+            help_text = _("Spine shelves paint a recess behind the books and "
+                .. "a shadow either side of each spine, which is what makes "
+                .. "the shelf look deep. Turn this off if drawing it is slow "
+                .. "on your device; the books then sit flat on the shelf."),
+            checked_func = function()
+                return BookshelfSettings.read("spine_no_shadows", false) == true
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                local off = BookshelfSettings.read("spine_no_shadows", false) == true
+                BookshelfSettings.save("spine_no_shadows", not off)
+                -- The depth is built into the shelf PLAN (the recess is a
+                -- row-level widget, not part of a book's cached render), so
+                -- the plan is what has to go. invalidateRender is no help
+                -- here: with no filepath it returns immediately.
+                pcall(function()
+                    local SpineShelf = require("lib/bookshelf_spine_shelf")
+                    if SpineShelf.dropPlanCache then SpineShelf.dropPlanCache() end
+                end)
+                -- And the shelf on screen has to be rebuilt from it, or the
+                -- flip shows nothing until something else rebuilds it.
+                if self._bw and self._bw._rebuild then self._bw:_rebuild() end
+                UIManager:setDirty("all", "ui")
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+        },
+        {
+            -- Plank designs (the built-in Oak, on by default, or a pack's) are
+            -- optional and cost a black and white Kindle ~35ms per spine-shelf
+            -- tap, so they can be switched off here (maintainer). The row says
+            -- which one is in use; choosing a plank elsewhere switches them
+            -- back on (bookshelf_theme_pack.setDesignsOn).
+            text_func = function()
+                local lbl = require("lib/bookshelf_theme_pack").plankRowLabel()
+                if not lbl then return _("Plank designs: none in use") end
+                return T(_("Plank designs: %1"), lbl)
+            end,
+            help_text = _("Draw plank designs (Oak, or one from a pack or a "
+                .. "theme) on spine shelves. Drawing them is slow on some black "
+                .. "and white e-readers; turn this off to use the plain plank "
+                .. "color instead. Choosing a plank again, in the Plank picker, "
+                .. "turns this back on."),
+            checked_func = function()
+                return require("lib/bookshelf_theme_pack").designsOn()
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                local TP = require("lib/bookshelf_theme_pack")
+                TP.setDesignsOn(not TP.designsOn())
+                if self._bw and self._bw._rebuild then self._bw:_rebuild() end
+                UIManager:setDirty("all", "ui")   -- the band under the last row
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+        },
+        {
+            text = _("Close books in the background"),
             help_text = _("Show Bookshelf immediately when leaving a "
                 .. "book. The book finishes closing at the next quiet "
                 .. "moment - opening another book, half a minute of "
@@ -2607,7 +4356,7 @@ function Settings:_performanceSubItems()
                 .. "never has to wait for it. Until then, going "
                 .. "straight back into the same book is instant. Turn "
                 .. "this off to close books fully before Bookshelf "
-                .. "appears, as before."),
+                .. "appears."),
             checked_func = function()
                 return BookshelfSettings.nilOrTrue("hot_park")
             end,
@@ -2618,12 +4367,64 @@ function Settings:_performanceSubItems()
             end,
         },
         {
-            text = _("Pre-warm chip cache"),
-            help_text = _("Warms each chip's data in the background shortly"
-                .. " after launch so switching chips is instant. On a large"
-                .. " library with many chips this adds a few seconds of work"
+            -- lib/bookshelf_anti_ghost. Was "Use E-ink refresh rate for shelf
+            -- pages" (issue 529), which is Auto here; that setting reads as
+            -- Auto when it was on. Off by default: a flash costs time.
+            text_func = function()
+                local Ghost = require("lib/bookshelf_anti_ghost")
+                local names = { off = _("Off"), auto = _("Auto"), ghostbusters = _("Ghostbusters") }
+                return T(_("Anti-ghosting: %1"), names[Ghost.mode()] or Ghost.mode())
+            end,
+            help_text = _("Flashes that clear e-ink ghosting, colour screens most of all. "
+                .. "Off: no flashes of Bookshelf's own. "
+                .. "Auto: shelf page turns flash as often as KOReader's own Full refresh "
+                .. "rate (Screen > E-ink settings) does for book pages. "
+                .. "Ghostbusters: everything that can leave a ghost flashes: page turns "
+                .. "and shelf switches (just the shelf's area), showing and hiding the "
+                .. "top panel, closing a menu or a popup, and the whole screen on a "
+                .. "change of theme. A flash takes a little longer. E-ink only."),
+            sub_item_table_func = function()
+                local Ghost = require("lib/bookshelf_anti_ghost")
+                local out = {}
+                for _i, m in ipairs({ { "off", _("Off") },
+                                       { "auto", _("Auto (follow KOReader's refresh rate)") },
+                                       { "ghostbusters", _("Ghostbusters") } }) do
+                    out[#out + 1] = {
+                        text = m[2], radio = true, keep_menu_open = true,
+                        checked_func = function() return Ghost.mode() == m[1] end,
+                        callback = function() Ghost.set(m[1]) end,
+                    }
+                end
+                return out
+            end,
+        },
+        {
+            -- Our modules load from compiled copies (lib/bookshelf_bytecode),
+            -- ~0.3-0.5 s off a PW5 start. The start guard switches this off
+            -- by itself after two starts that did not settle (issue 621).
+            text = _("Compiled code cache"),
+            help_text = _("Keep a compiled copy of Bookshelf's code, so KOReader "
+                .. "starts faster (about half a second on a Kindle Paperwhite). "
+                .. "Turn it off if Bookshelf has trouble starting on your device. "
+                .. "Bookshelf also turns it off by itself if it fails to start "
+                .. "twice in a short time. Takes effect when KOReader restarts."),
+            checked_func = function()
+                return require("lib/bookshelf_start_guard").bytecodeOn()
+            end,
+            keep_menu_open = true,
+            callback = function(touchmenu_instance)
+                local G = require("lib/bookshelf_start_guard")
+                G.setBytecode(not G.bytecodeOn())
+                if touchmenu_instance then touchmenu_instance:updateItems() end
+            end,
+        },
+        {
+            text = _("Pre-warm shelf cache"),
+            help_text = _("Warms each shelf's data in the background shortly"
+                .. " after launch so switching shelves is instant. On a large"
+                .. " library with many shelves this adds a few seconds of work"
                 .. " after startup; turn it off for a quicker, lighter launch"
-                .. " (chips then load on first use)."),
+                .. " (shelves then load on first use)."),
             checked_func = function()
                 return BookshelfSettings.nilOrTrue("prewarm_chip_cache")
             end,
@@ -2639,16 +4440,21 @@ function Settings:_performanceSubItems()
         },
         {
             text_func = function()
+                local SCC = require("lib/bookshelf_scaled_cover_cache")
                 return _("Cover cache") .. ": "
-                    .. tostring(BookshelfSettings.read("cover_cache_mb") or 24)
+                    .. tostring(BookshelfSettings.read("cover_cache_mb") or SCC.deviceDefaultBudgetMB())
                     .. " MB"
             end,
-            help_text = _("How much memory to use for ready-scaled book covers. "
+            -- The default follows the device's memory (12 MB below 384 MB,
+            -- 24 below 1 GiB, 48 from 1 GiB up), so the help names the
+            -- figure for THIS device.
+            help_text = T(_("How much memory to use for ready-scaled book covers. "
                 .. "A bigger cache keeps more covers warm -- smoother paging and "
-                .. "preloading -- at the cost of RAM. Default 24 MB. Lower it if "
+                .. "preloading -- at the cost of RAM. Default %1 MB on this device. Lower it if "
                 .. "memory is tight; raise it on a device with plenty of RAM. "
                 .. "(How many covers that holds depends on their size: roughly "
-                .. "200-400 small grayscale covers, fewer large or colour ones.)"),
+                .. "200-400 small grayscale covers, fewer large or color ones.)"),
+                require("lib/bookshelf_scaled_cover_cache").deviceDefaultBudgetMB()),
             keep_menu_open = true,
             callback = function(touchmenu_instance)
                 self:_pickCoverCacheBudget(touchmenu_instance)
@@ -2656,16 +4462,36 @@ function Settings:_performanceSubItems()
         },
         {
             text = _("Clear cover cache"),
-            help_text = _("Drop all cached scaled covers from memory. "
+            help_text = _("Drop all cached scaled covers, in memory and on disk, "
+                .. "and the covers downloaded from OPDS catalogs. "
                 .. "Use this when a book's cover has been updated outside "
                 .. "KOReader (e.g. a metadata-enrichment tool rewrote the "
-                .. "EPUB) and the old cover is still showing on the shelf. "
-                .. "The next render fetches fresh covers from the EPUBs. "
-                .. "Restarting KOReader has the same effect."),
+                .. "EPUB, or the cover was changed on a catalog's server) "
+                .. "and the old cover is still showing on the shelf. "
+                .. "The next render fetches fresh covers from the EPUBs "
+                .. "and the catalogs."),
             keep_menu_open = true,
             callback = function()
                 local ScaledCoverCache = require("lib/bookshelf_scaled_cover_cache")
                 ScaledCoverCache:clear()
+                -- Spine colours are sampled from the covers and saved, so a
+                -- fresh cover needs a fresh colour too (issue 537).
+                pcall(function() require("lib/bookshelf_spine_shelf").forgetLooks() end)
+                -- Catalog covers too (issue 637): a server can change a cover
+                -- behind the same url, and this is the reader's way to have
+                -- them all downloaded again.
+                pcall(function() require("lib/bookshelf_opds_covers").clearCache() end)
+                if self._bw and self._bw._rebuild then
+                    self._bw:_rebuild()
+                    UIManager:setDirty("all", "ui")
+                    -- That rebuild is passive, so on a catalog's shelf it
+                    -- would leave placeholders until the next page turn; the
+                    -- cover pass fills them again now. Not a catalog: it
+                    -- returns at once.
+                    if self._bw._opdsEnsureCovers then
+                        pcall(function() self._bw:_opdsEnsureCovers() end)
+                    end
+                end
                 UIManager:show(Notification:new{
                     text    = _("Cover cache cleared"),
                     timeout = 2,
@@ -2716,19 +4542,23 @@ end
 function Settings:_behaviourSubItems()
     -- Shared builder for the two animation-speed rows (#259): the page-turn
     -- wipe (shelf pagination + chip-bar paging) and the start-menu reveal.
-    -- Same Off/Fast/Medium/Slow choices, separate keys; defaults come from
+    -- Same Off/Fast/Normal/Smooth choices, separate keys; defaults come from
     -- PageWipe.DEFAULTS (the menu repaints a taller region, so it defaults
     -- snappier than the page wipe).
+    --
+    -- Where a device's own page-turn sweep drives only the pixels that change,
+    -- the same speeds play that sweep instead of the wipe (PageWipe.resolveSteps):
+    -- no choice of its own. The row reads the speed as a turn does
+    -- (PageWipe.speedOf), so a "hardware" stored while it had one (never
+    -- released) ticks Smooth, which is what it plays.
     local function animRow(title, key, help)
         local PageWipe = require("lib/bookshelf_page_wipe")
         local MODE_LABELS = { off    = _("Off"),
                               fast   = _("Fast"),
-                              medium = _("Medium"),
-                              slow   = _("Slow") }
+                              medium = _("Normal"),
+                              slow   = _("Smooth") }
         local default = PageWipe.DEFAULTS[key]
-        local function cur()
-            return BookshelfSettings.read(key) or default
-        end
+        local function cur() return PageWipe.speedOf(key) end
         return {
             text_func = function()
                 return title .. ": " .. (MODE_LABELS[cur()] or MODE_LABELS[default])
@@ -2750,8 +4580,8 @@ function Settings:_behaviourSubItems()
                 return {
                     row(_("Off"),    "off"),
                     row(_("Fast"),   "fast"),
-                    row(_("Medium"), "medium"),
-                    row(_("Slow"),   "slow"),
+                    row(_("Normal"), "medium"),
+                    row(_("Smooth"), "slow"),
                 }
             end,
         }
@@ -2771,7 +4601,7 @@ function Settings:_behaviourSubItems()
             end
             local labels = {
                 currently_reading = _("Currently reading"),
-                micro_modules     = _("Micro modules"),
+                micro_modules     = _("Modules"),
             }
             local function setMode(mode, touchmenu_instance)
                 BookshelfSettings.save("hero_area_mode", mode)
@@ -2805,13 +4635,13 @@ function Settings:_behaviourSubItems()
             end
             return {
                 text_func = function()
-                    return _("Hero area starts with") .. ": " .. labels[readMode()]
+                    return _("Top panel starts with") .. ": " .. labels[readMode()]
                 end,
-                help_text = _("What the hero area at the top of the bookshelf"
+                help_text = _("What the top panel above the shelf"
                     .. " shows when it opens: the book you're currently"
-                    .. " reading, or a grid of micro-modules (clock, quote,"
+                    .. " reading, or a grid of modules (clock, quote,"
                     .. " random book, reading goals…). You can also switch"
-                    .. " between them with the chips above the shelves."),
+                    .. " between them from the shelf menu."),
                 sub_item_table_func = function()
                     return {
                         optionRow("currently_reading", labels.currently_reading),
@@ -2826,7 +4656,7 @@ function Settings:_behaviourSubItems()
     -- existing users keep their behaviour; that toggle still governs the
     -- hero-card double-tap separately.
     local tap_labels = {
-        show_detail = _("Show book detail in hero"),
+        show_detail = _("Show the book's details"),
         open        = _("Open with a single tap"),
         open_double = _("Open with a double tap"),
     }
@@ -2850,13 +4680,13 @@ function Settings:_behaviourSubItems()
     end
     items[#items + 1] = {
         text_func = function()
-            return _("Tap a book in expanded shelf") .. ": "
+            return _("Tap a book in full screen shelves") .. ": "
                 .. tap_labels[BookshelfSettings.expandedTapAction()]
         end,
-        help_text = _("What tapping a book does in the expanded shelf: show"
-            .. " that book's detail in the hero area, open it with a single"
+        help_text = _("What tapping a book does in full screen shelves: show"
+            .. " that book's detail in the top panel, open it with a single"
             .. " tap, or open it with a double tap (first tap selects). The"
-            .. " hero card's own double-tap-to-open is the next row."),
+            .. " top panel's own double-tap-to-open is the next row."),
         sub_item_table_func = function()
             return {
                 tapRow("show_detail", tap_labels.show_detail),
@@ -2865,16 +4695,30 @@ function Settings:_behaviourSubItems()
             }
         end,
     }
+    -- Every one of Bookshelf's own gestures, each switchable: to find out
+    -- what there is, and to lock a device down (maintainer: "for kids").
+    -- Absorbs issue 366's "Swipe down leaves full screen shelves" row (same
+    -- setting). Tapping a book and swiping pages are not in it: without them
+    -- the shelf cannot be used.
+    items[#items + 1] = {
+        text = _("Bookshelf gestures"),
+        help_text = _("Switch off any of Bookshelf's own gestures. A gesture"
+            .. " switched off does nothing on the shelf. Tapping a book and"
+            .. " swiping between pages always work."),
+        sub_item_table_func = function()
+            return require("lib/bookshelf_gestures").menuItems()
+        end,
+    }
     items[#items + 1] = {
         text = _("Double tap to open books"),
-        help_text = _("When enabled, opening a book from the hero "
-            .. "card or from a shelf cover in expanded mode requires "
+        help_text = _("When enabled, opening a book from the top panel "
+            .. "card or from a shelf cover in full screen shelves requires "
             .. "two taps -- the first selects the cover (focus "
             .. "ring), the second commits. Useful if you tend to "
             .. "open books accidentally while browsing. Regular "
-            .. "shelf covers (with the hero visible) already work "
-            .. "this way -- tap stages the book as the hero "
-            .. "preview, tap the hero opens it -- and are "
+            .. "shelf covers (with the top panel visible) already work "
+            .. "this way -- tap stages the book in the top "
+            .. "panel, tapping that opens it -- and are "
             .. "unaffected by this setting."),
         checked_func   = function()
             return BookshelfSettings.isTrue("tap_to_open_double")
@@ -2892,18 +4736,78 @@ function Settings:_behaviourSubItems()
         -- End the tap band.
         separator = true,
     }
+    -- The footer bar (maintainer): shown; hidden, the shelf taking its
+    -- space; or its buttons kept where they are but not drawn, shown while
+    -- the keys are in it. Both hidden modes show it while selecting books.
+    local footer_labels = { show = _("Show"), hide = _("Hide"), invisible = _("Invisible buttons") }
+    local function footerMode()
+        local v = BookshelfSettings.read("footer_bar", "show")
+        return footer_labels[v] and v or "show"
+    end
+    local function footerRow(value, help)
+        return {
+            text = footer_labels[value],
+            help_text = help,
+            radio = true,
+            checked_func = function() return footerMode() == value end,
+            callback = function()
+                BookshelfSettings.save("footer_bar", value)
+                -- The layout changes (Hide gives the shelf more room).
+                if self._bw and self._bw._rebuild then
+                    self._bw:_rebuild()
+                    UIManager:setDirty(self._bw, "ui")
+                end
+            end,
+        }
+    end
+    items[#items + 1] = {
+        text_func = function()
+            return _("Footer bar") .. ": " .. footer_labels[footerMode()]
+        end,
+        help_text = _("The bar along the bottom of the shelf, with the menu button and the page arrows."),
+        sub_item_table_func = function()
+            return {
+                footerRow("show", _("The bar with the menu button and the page arrows.")),
+                footerRow("hide", _("No bar: the shelf uses its space. Swipe to turn pages; open the menu from KOReader's menu or a gesture. The bar comes back while you select books.")),
+                footerRow("invisible", _("The bar is not drawn, but its buttons still work where they were: the menu in its corner and the arrows to turn pages. Moving into it with the keys shows it.")),
+            }
+        end,
+        separator = true,
+    }
     items[#items + 1] = animRow(_("Page turn animation"), "shelf_page_animation",
-        _("Animate shelf page turns and chip-bar paging with a wipe "
+        _("Animate shelf page turns and shelf-menu paging with a wipe "
         .. "effect. E-ink only (the effect relies on the panel's "
-        .. "refresh, so it does nothing on LCD screens). Fast / Medium "
-        .. "/ Slow trade snappiness for smoothness. Slow looks "
-        .. "smoothest but takes longer on older panels."))
+        .. "refresh, so it does nothing on LCD screens). Fast / Normal "
+        .. "/ Smooth trade snappiness for smoothness. Smooth takes "
+        .. "longer on older panels."))
     items[#items + 1] = animRow(_("Start menu animation"), "start_menu_animation",
         _("Animate the start menu opening and closing. Separate from "
         .. "the page-turn wipe, so you can keep one and turn off the "
         .. "other - the menu reveal repaints a taller area and can "
         .. "look choppy on some screens, particularly while reading. "
         .. "E-ink only."))
+    items[#items + 1] = animRow(_("Full screen animation"), "full_screen_animation",
+        _("Animate full screen shelves coming on and off: the shelf wipes "
+        .. "up over the top panel's space, and the panel wipes back down "
+        .. "over it. E-ink only."))
+    -- Only where a start-up patch has given the screen a sweep of its own
+    -- (PageWipe.hardwareOffered): on by default, and off shows the shelf as
+    -- a device without the patch has it.
+    local PageWipe = require("lib/bookshelf_page_wipe")
+    if PageWipe.hardwareOffered() then
+        items[#items + 1] = {
+            text = _("Use the screen's own sweep"),
+            help_text = _("A patch on this device lets the screen sweep pages across by itself, and the animations above use it. Turn this off to see the software wipe that devices without the patch use. Night mode keeps the software wipe."),
+            checked_func = function()
+                return BookshelfSettings.read(PageWipe.SWEEP_OFF_KEY) ~= true
+            end,
+            keep_menu_open = true,
+            callback = function()
+                local off = BookshelfSettings.read(PageWipe.SWEEP_OFF_KEY) == true
+                BookshelfSettings.save(PageWipe.SWEEP_OFF_KEY, not off or nil)
+            end,
+        }
+    end
     items[#items + 1] = {
         text = _("Closing book notification"),
         help_text = _("Show a 'Closing book…' message in the center "
@@ -2928,6 +4832,60 @@ end
 -- Library & search: the metadata/search half of the old Advanced menu, plus
 -- the collection manager (demoted from the top level in 4.0 - it stays
 -- reachable from its other routes, e.g. collection chips).
+-- _choiceRow(opts) -> a row that opens a short radio list of named values.
+--
+-- Same shape as the shelf theme picker: the current value rides in the row's
+-- own label so the menu answers "what is this set to" without being opened,
+-- and the pick applies immediately rather than on a Done.
+--   opts.key / opts.default   the setting, and what an untouched library has
+--   opts.options              { { value = ..., label = function() end }, ... }
+--   opts.on_change            called after the save, for anything that has to
+--                             be rebuilt or repainted
+function Settings:_choiceRow(opts)
+    local function current()
+        local v = BookshelfSettings.read(opts.key, opts.default)
+        for _i, o in ipairs(opts.options) do
+            if o.value == v then return v end
+        end
+        -- A value nothing offers (an older build, a hand-edited file) reads
+        -- as the default rather than showing the reader a word they cannot
+        -- find in the list below.
+        return opts.default
+    end
+    local function labelFor(v)
+        for _i, o in ipairs(opts.options) do
+            if o.value == v then return o.label() end
+        end
+        return tostring(v)
+    end
+    return {
+        text_func = function() return opts.label .. ": " .. labelFor(current()) end,
+        help_text = opts.help,
+        keep_menu_open = true,
+        sub_item_table_func = function()
+            local rows = {}
+            for _i, o in ipairs(opts.options) do
+                local value = o.value
+                rows[#rows + 1] = {
+                    text         = o.label(),
+                    radio        = true,
+                    checked_func = function() return current() == value end,
+                    keep_menu_open = true,
+                    callback = function(touchmenu_instance)
+                        BookshelfSettings.save(opts.key, value)
+                        BookshelfSettings.flush()
+                        if opts.on_change then opts.on_change() end
+                        if touchmenu_instance and touchmenu_instance.updateItems then
+                            touchmenu_instance:updateItems()
+                        end
+                    end,
+                }
+            end
+            return rows
+        end,
+    }
+end
+
 function Settings:_librarySubItems()
     local plugin = self._plugin
     local items = {
@@ -2942,10 +4900,36 @@ function Settings:_librarySubItems()
                 UIManager:nextTick(function() plugin:scanAllMetadata() end)
             end,
         },
+        {
+            text      = _("Extract page counts\xE2\x80\xA6"),
+            help_text = _("Find page counts for your books, so spines, page"
+                .. " count badges and tokens reflect their length. Publisher page numbers and Hardcover editions"
+                .. " are used where a book has them; the rest are rendered in"
+                .. " the background at your reading settings, which can take a"
+                .. " while on a large library."),
+            callback  = function(touchmenu_instance)
+                if touchmenu_instance then
+                    UIManager:close(touchmenu_instance)
+                end
+                -- Choices first (sources, fill or recount, delete); the
+                -- dialog starts the scan.
+                UIManager:nextTick(function()
+                    require("lib/bookshelf_page_count_dialog").show(
+                        function(opts) plugin:scanPageCounts(opts) end,
+                        function()
+                            local bw = self._bw
+                            if bw and bw._rebuild then
+                                bw:_rebuild()
+                                UIManager:setDirty(bw, "ui")
+                            end
+                        end)
+                end)
+            end,
+        },
     {
         text     = _("Manage collections\xE2\x80\xA6"),
         help_text = _("Create, rename, reorder and delete collections."
-            .. " Also reachable from collection chips and stacks."),
+            .. " Also reachable from collection shelves and stacks."),
         callback = function()
             local CollectionManager = require("lib/bookshelf_collection_manager")
             CollectionManager.show{
@@ -3000,7 +4984,7 @@ function Settings:_librarySubItems()
                 return _("Author name formatting") .. ": " .. label
             end,
             help_text = _("How author names are displayed on the Authors"
-                .. " chip. Auto keeps whichever form was first found"
+                .. " shelf. Auto keeps whichever form was first found"
                 .. " (\"Richard Osman\" or \"Osman, Richard\"). First Last"
                 .. " and Last, First force every author card into the same"
                 .. " shape regardless of how each book stored the name."),
@@ -3032,6 +5016,31 @@ function Settings:_librarySubItems()
                     row(_("First Last"),   "first_last"),
                     row(_("Last, First"),  "last_first"),
                 }
+            end,
+        },
+        -- How a spine's title runs, and what the footer counts. Both are
+        -- library-wide display rules, so they sit with the other ones here
+        -- rather than in the shelf style dialog, which pins per shelf.
+        self:_choiceRow{
+            label   = _("Spine text direction"),
+            help    = _("Which way a title runs down a spine. British and "
+                .. "American books are printed to read downwards; Continental "
+                .. "European printing runs the other way. Spines only."),
+            key     = "spine_text_direction",
+            default = "top_down",
+            options = {
+                { value = "top_down",  label = function() return _("Top to bottom") end },
+                { value = "bottom_up", label = function() return _("Bottom to top") end },
+            },
+            on_change = function()
+                -- The direction is baked into each cached spine render, and
+                -- the key knows it, so a rebuild is all that is needed: the
+                -- old bitmaps stay cached under their own key and the new
+                -- ones are drawn beside them.
+                if self._bw and self._bw._rebuild then
+                    self._bw:_rebuild()
+                    UIManager:setDirty(self._bw, "ui")
+                end
             end,
         },
         {
@@ -3082,6 +5091,18 @@ function Settings:_librarySubItems()
             callback = function(touchmenu_instance)
                 self:_pickImageLibraryPath(touchmenu_instance)
             end,
+        },
+        {
+            text = _("Find author images online\xE2\x80\xA6"),
+            help_text = _("Looks up a photo of every author on your shelves that has no image yet, from Open Library, or Wikipedia when it has none, and saves it in the image library's authors folder. Images you already have are kept. To replace one author's image, long-press the author and choose Find author image online."),
+            -- The menu closes first, as for Extract page counts: the pass
+            -- reports in the shelf's status line, which the menu would cover.
+            callback = function(touchmenu_instance)
+                if touchmenu_instance then UIManager:close(touchmenu_instance) end
+                UIManager:nextTick(function()
+                    require("lib/bookshelf_author_images_flow").findAll(self._bw)
+                end)
+            end,
             separator = true,  -- end the metadata band
         },
         -- ── search ──
@@ -3101,6 +5122,71 @@ function Settings:_librarySubItems()
                 local enabled = BookshelfSettings.read("search_include_folders") == true
                 BookshelfSettings.save("search_include_folders", not enabled)
                 BookshelfSettings.flush()
+            end,
+        },
+        {
+            -- Issue 371. On by default, as it always was.
+            text = _("Include genres and tags in search results"),
+            help_text = _("When searching, also match books by their genres"
+                .. " and tags, and list matching genres as results. Turn off"
+                .. " if you search by title, author or series and the genre"
+                .. " matches get in the way."),
+            checked_func   = function()
+                return BookshelfSettings.read("search_include_genres") ~= false
+            end,
+            keep_menu_open = true,
+            callback = function()
+                local enabled = BookshelfSettings.read("search_include_genres") ~= false
+                BookshelfSettings.save("search_include_genres", not enabled)
+                BookshelfSettings.flush()
+            end,
+        },
+        {
+            -- Grouped shelves file a book with several authors, genres or
+            -- collections under each; this files it under one
+            -- (Repo.oneGroupPerBook).
+            text = _("Show each book in one group only"),
+            help_text = _("On Authors, Genres and Collections shelves, a book"
+                .. " with several authors, genres or collections appears under"
+                .. " its first one only: the first listed in the book, or the"
+                .. " collection highest in KOReader's collection list. Search"
+                .. " and filters still find it under all of them."),
+            checked_func = function()
+                return BookshelfSettings.read("group_first_only") == true
+            end,
+            keep_menu_open = true,
+            callback = function()
+                local on = BookshelfSettings.read("group_first_only") == true
+                BookshelfSettings.save("group_first_only", not on)
+                BookshelfSettings.flush()
+                if self._bw and self._bw._rebuild then
+                    self._bw:_rebuild()
+                    UIManager:setDirty(self._bw, "ui")
+                end
+            end,
+        },
+        {
+            -- Issue 428. On by default: calibre's title_sort, or a leading
+            -- The / A / An dropped, for titles and series names alike. Off
+            -- sorts both exactly as written.
+            text = _("Ignore The, A, An when sorting"),
+            help_text = _("Sorts titles and series names by the word after a "
+                .. "leading The, A or An, and uses Calibre's title sort where "
+                .. "a book has one. Turn off to sort them exactly as written."),
+            checked_func = function()
+                return BookshelfSettings.read("sort_ignore_articles") ~= false
+            end,
+            keep_menu_open = true,
+            callback = function()
+                local on = BookshelfSettings.read("sort_ignore_articles") ~= false
+                BookshelfSettings.save("sort_ignore_articles", not on)
+                -- Same as the pinyin row below: the save bumps the settings
+                -- generation, the sort engine re-reads the flag and drops its
+                -- per-record keys on the next sort, and this rebuild sorts.
+                if self._bw and self._bw._rebuild then
+                    self._bw:_rebuild()
+                    UIManager:setDirty(self._bw, "ui")
+                end
             end,
         },
         {
@@ -3132,6 +5218,89 @@ function Settings:_librarySubItems()
     }
     return items
 end
+-- Everything Bookshelf paints into the READER, gathered in one place under
+-- Advanced. These used to be scattered: the status-line switch sat beside the
+-- line it controls at the top of Settings, and the launcher buttons sat at the
+-- bottom of the Start menu behind a fake greyed heading. All of it is opt-in,
+-- none of it is visible from the library, and it is fiddly to make look right
+-- alongside another plugin drawing its own reader furniture - so it belongs
+-- together, and it belongs out of the way.
+--
+-- The submenu title carries the reader-only scope, which is what the greyed
+-- "While reading" heading row in the Start menu was faking. That row is gone.
+function Settings:_whileReadingSubItems()
+    local items = {}
+    -- Bookshelf's own status line, drawn across the top of the reader by
+    -- lib/bookshelf_reader_status through the same registerViewModule route as
+    -- the launcher buttons below - so it works with bookends absent or
+    -- disabled. Bookends' only involvement is moving its top row, and any
+    -- top-anchored progress bar, below the height we publish.
+    --
+    -- Not gated on self._bw, unlike the Status line editor row: that one needs
+    -- the shelf widget for its live preview, whereas this is a plain switch and
+    -- is at its most useful from inside a book. refreshReaderStatusLine makes
+    -- it take effect there and then, rather than on the next book open.
+    items[#items + 1] = {
+        text      = _("Show status line"),
+        help_text = _("Puts Bookshelf's status line across the top of the reader, drawn by the same code that draws it on the shelf, so it reads the same in both. Edit the line itself under Settings > Status line. If you also use Bookends, its top row and any top-anchored progress bar move down to make space."),
+        checked_func = function()
+            return require("lib/status_line").showInReader(BookshelfSettings.view())
+        end,
+        callback = function()
+            local StatusLine = require("lib/status_line")
+            local on = not StatusLine.showInReader(BookshelfSettings.view())
+            -- save() flushes: a switch the user just flipped should survive a
+            -- hard reset.
+            BookshelfSettings.save("status_in_reader", on)
+            refreshReaderStatusLine()
+        end,
+        separator = true,
+    }
+    -- In-reader launcher buttons (opt-in, off by default): small persistent
+    -- buttons in the reader's corners that open the start menu and the
+    -- micro-module grid. Registered at reader init, so they take effect the
+    -- next time a book is opened. Two independent buttons; each falls back to
+    -- the old shared reader_launcher_button until explicitly set, so existing
+    -- installs are unchanged.
+    local RB = require("lib/bookshelf_reader_buttons")
+    items[#items + 1] = {
+        text = _("Show menu button"),
+        help_text = _("Adds the Bookshelf menu button to the reader. Takes effect"
+            .. " the next time you open a book."),
+        checked_func = function() return RB.showMenu() end,
+        callback = function()
+            BookshelfSettings.save("reader_menu_button", not RB.showMenu())
+            refreshReaderLauncher()
+        end,
+    }
+    items[#items + 1] = {
+        text = _("Show modules button"),
+        help_text = _("Adds the modules button to the reader, in the corner"
+            .. " opposite the menu button. Takes effect the next time you open a"
+            .. " book."),
+        checked_func = function() return RB.showModules() end,
+        callback = function()
+            BookshelfSettings.save("reader_modules_button", not RB.showModules())
+            refreshReaderLauncher()
+        end,
+    }
+    items[#items + 1] = {
+        text = _("Launcher button position and size") .. "\xE2\x80\xA6",
+        help_text = _("Position, size, side and which edge the in-reader launcher"
+            .. " buttons sit on. Opens a blank screen showing just the buttons,"
+            .. " so you can see them move as you adjust."),
+        enabled_func = function()
+            -- Only meaningful when at least one launcher is actually painted.
+            return RB.showMenu() or RB.showModules()
+        end,
+        keep_menu_open = true,
+        callback = function(touchmenu_instance)
+            self:_pickLauncherButtons(touchmenu_instance)
+        end,
+    }
+    return items
+end
+
 function Settings:_advancedSubItems()
     local items = {
         {
@@ -3139,26 +5308,32 @@ function Settings:_advancedSubItems()
             sub_item_table_func = function()
                 return self:_performanceSubItems()
             end,
-            -- End the performance band (before the resets).
+        },
+        {
+            text                = _("While reading"),
+            sub_item_table_func = function()
+                return self:_whileReadingSubItems()
+            end,
+            -- End the band of submenus (before the resets).
             separator = true,
         },
         {
-            text     = _("Reset chip bar to defaults"),
-            help_text = _("Clears your custom chip layout (which chips are "
+            text = ICON_RESET .. _("Reset shelf menu to defaults"),
+            help_text = _("Clears your custom shelf menu (which shelves are "
                 .. "shown, their order, their labels and icons, their "
                 .. "sources and filters and sorts) and restores the "
-                .. "fresh-install chip set: Home / Recent / Series / "
-                .. "Favourites enabled, the rest available to toggle on. "
-                .. "Also returns the active chip to Home and the page "
-                .. "indicator to 1. Other settings (hero text, fonts, "
+                .. "fresh-install set: Home / Recent / Series / "
+                .. "Favorites enabled, the rest available to toggle on. "
+                .. "Also returns the active shelf to Home and the page "
+                .. "indicator to 1. Other settings (top-panel text, fonts, "
                 .. "colors) are unaffected."),
             callback = function(touchmenu_instance)
                 local ConfirmBox = require("ui/widget/confirmbox")
                 UIManager:show(ConfirmBox:new{
-                    text = _("Reset the chip bar to default settings?\n\n"
-                        .. "All custom chips you have created or edited "
-                        .. "will be lost. Other Bookshelf settings (hero "
-                        .. "text, fonts, colors) are unaffected."),
+                    text = _("Reset the shelf menu to default settings?\n\n"
+                        .. "All custom shelves you have created or edited "
+                        .. "will be lost. Other Bookshelf settings (top "
+                        .. "panel text, fonts, colors) are unaffected."),
                     ok_text = _("Reset"),
                     ok_callback = function()
                         BookshelfSettings.delete("tabs")
@@ -3191,17 +5366,17 @@ function Settings:_advancedSubItems()
             end,
         },
         {
-            text     = _("Reset book detail area to defaults"),
-            help_text = _("Clears your hero/book-detail customizations and "
+            text = ICON_RESET .. _("Reset top panel content to defaults"),
+            help_text = _("Clears your top-panel customizations and "
                 .. "restores the fresh-install detail layout, including the "
                 .. "bundled title (Inter ExtraBold) and author (Caveat) fonts. "
-                .. "The Bookshelf UI font and chip bar are unaffected."),
+                .. "The Bookshelf UI font and shelf menu are unaffected."),
             callback = function(touchmenu_instance)
                 local ConfirmBox = require("ui/widget/confirmbox")
                 UIManager:show(ConfirmBox:new{
-                    text = _("Reset the book detail area to default settings?\n\n"
-                        .. "All hero/detail text and font customizations will be "
-                        .. "lost. The Bookshelf UI font and chip bar are unaffected."),
+                    text = _("Reset the top panel's content to default settings?\n\n"
+                        .. "All top-panel text and font customizations will be "
+                        .. "lost. The Bookshelf UI font and shelf menu are unaffected."),
                     ok_text = _("Reset"),
                     ok_callback = function()
                         local Regions = require("lib/bookshelf_hero_regions")
@@ -3215,17 +5390,25 @@ function Settings:_advancedSubItems()
                     end,
                 })
             end,
-            -- End the resets band before the betas.
+            -- End the resets band before the calibre switch.
             separator = true,
         },
         {
-            text = _("BETA: Read calibre metadata.calibre"),
+            text = _("Read calibre metadata.calibre"),
+            -- Says what the code does. The previous wording promised the
+            -- opposite ("Calibre data only fills gaps"), which is how a
+            -- Calibre library built from filenames ended up overriding
+            -- correct metadata with a chapter title as the author (#381).
             help_text = _("For users with a Calibre-managed library. "
-                .. "Reads the metadata.calibre JSON file at home_dir to "
-                .. "cover title / authors / series / tags / language for "
-                .. "every book in the library — no per-book extraction "
-                .. "needed. BIM-cached metadata still wins per field; "
-                .. "Calibre data only fills gaps."),
+                .. "Reads the metadata.calibre file in your home folder, or "
+                .. "the folder above it, to "
+                .. "fill in title, authors, series, tags, language and "
+                .. "description for every book at once, with no per-book "
+                .. "extraction. Calibre's values take priority over the "
+                .. "metadata KOReader extracted from the book file itself. "
+                .. "Anything you have edited in Book information still wins "
+                .. "over both. Covers and page counts always come from "
+                .. "KOReader."),
             checked_func   = function()
                 return BookshelfSettings.read("calibre_metadata") == true
             end,
@@ -3243,32 +5426,62 @@ function Settings:_advancedSubItems()
                 end
             end,
         },
+        {
+            text = _("Genres from calibre only"),
+            help_text = _("For a book that is in your calibre library, use "
+                .. "only calibre's tags as its genres, even when calibre has "
+                .. "none for it, never the tags stored in the book file. "
+                .. "Useful after retagging in calibre, so the file's old tags "
+                .. "don't come back as genres of their own. A book set to "
+                .. "Embedded in its own Tags section still uses those."),
+            enabled_func = function()
+                return BookshelfSettings.read("calibre_metadata") == true
+            end,
+            checked_func = function()
+                return BookshelfSettings.isTrue("calibre_genres_only")
+            end,
+            keep_menu_open = true,
+            callback = function()
+                BookshelfSettings.save("calibre_genres_only",
+                    not BookshelfSettings.isTrue("calibre_genres_only") or nil)
+                BookshelfSettings.flush()
+                local ok, Repo = pcall(require, "lib/bookshelf_book_repository")
+                if ok and Repo and Repo.invalidateWalkCache then
+                    Repo.invalidateWalkCache()
+                end
+                if self._bw and self._bw._rebuild then
+                    self._bw:_rebuild()
+                    UIManager:setDirty(self._bw, "ui")
+                end
+            end,
+        },
+        {
+            text = _("Detect manga"),
+            help_text = _("Read each comic and EPUB's own metadata, in the "
+                .. "background, for whether it reads right to left. Manga "
+                .. "found this way are mirrored: paperbacks with the spine on "
+                .. "the right, facing out the other way and opening from the "
+                .. "right. Off: the files are not read for it, and every book "
+                .. "opens from the left."),
+            checked_func = function()
+                return BookshelfSettings.nilOrTrue("manga_detect")
+            end,
+            keep_menu_open = true,
+            callback = function()
+                BookshelfSettings.save("manga_detect", not BookshelfSettings.nilOrTrue("manga_detect"))
+                pcall(function()
+                    local SpineShelf = require("lib/bookshelf_spine_shelf")
+                    if SpineShelf.dropPlanCache then SpineShelf.dropPlanCache() end
+                end)
+                if self._bw and self._bw._rebuild then
+                    if self._bw._spine_fetch_cache then self._bw._spine_fetch_cache.at = 0 end
+                    self._bw:_rebuild()
+                end
+                UIManager:setDirty("all", "ui")
+            end,
+        },
     }
 
-    -- Kobo virtual-library shelf (beta). Always listed (like the calibre beta
-    -- toggle) so Kobo users can reliably find and enable it -- on non-Kobo
-    -- devices the option simply does nothing, because the "Kobo" chip is
-    -- separately gated on this setting AND KoboSource.isAvailable() (false
-    -- off-Kobo). Toggling rebuilds so the chip appears/disappears immediately.
-    items[#items + 1] = {
-        text = _("BETA: Kobo library shelf"),
-        help_text = _("Adds a \"Kobo\" chip that surfaces your Kobo "
-            .. "virtual library (the books managed by the Kobo store / "
-            .. "OGKevin's kobo.koplugin) as a Bookshelf shelf. Read-only; "
-            .. "covers and opening depend on that plugin. Kobo devices only."),
-        checked_func = function()
-            return BookshelfSettings.read("kobo_shelf") == true
-        end,
-        keep_menu_open = true,
-        callback = function()
-            local enabled = BookshelfSettings.read("kobo_shelf") == true
-            BookshelfSettings.save("kobo_shelf", not enabled)
-            if self._bw and self._bw._rebuild then
-                self._bw:_rebuild()
-                UIManager:setDirty(self._bw, "ui")
-            end
-        end,
-    }
     return items
 end
 
@@ -3294,150 +5507,6 @@ function Settings:_chipBarAnchor()
     end
 end
 
---- @param extra_button table|nil  Optional shortcut button rendered between
----   Default and Apply, shape `{ text = string, value = number }`. When tapped,
----   the dialog sets `value` to the supplied number, fires on_change, then
----   closes -- matching the one-tap-commit feel of the color picker's White
----   shortcut on the greyscale nudge for background_color.
---- @param anchor table|function|nil  Geom (or function returning `geom,
----   prefers_pop_down`) to hang the dialog off, instead of centring it. Passed
----   straight to ButtonDialog -> MovableContainer. Used by the pickers that
----   adjust something the CENTRED dialog would sit on top of -- the chip bar's
----   colours and font size -- since you cannot judge a colour you cannot see.
----   MovableContainer prefers ABOVE the anchor when there's room, so return
----   `prefers_pop_down = true` to keep the dialog clear of the thing itself.
-function Settings:showNudgeDialog(title, value, min_val, max_val, default_val, unit, on_change, on_close, small_step, large_step, touchmenu_instance, on_default, default_label, extra_button, anchor)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-    local orig_on_close = on_close
-    on_close = function()
-        restoreMenu()
-        if orig_on_close then orig_on_close() end
-    end
-    local dialog
-    local original_value = value
-    small_step = small_step or 1
-    if large_step == nil then large_step = 10 end
-
-    -- ButtonDialog:reinit() is free()+init(), and init() unconditionally rebuilds
-    -- self.movable as a FRESH MovableContainer with its default drag/hold/pan
-    -- gestures -- discarding the lockdown applied at creation (bottom of this
-    -- function). Left un-relocked, the FIRST nudge silently restores dragging;
-    -- subsequent taps on the closely-packed -/+ buttons get claimed by the
-    -- movable's hold/pan handling instead of the button, which wedges the touch
-    -- state machine (device log: repeated MovableContainer:onMovableTouch +
-    -- "set up hold timer", then all input going quiet -- looks like a crash).
-    -- Same failure _pickModalTabFontScale documents; every reinit here must go
-    -- through this helper.
-    local function reinitLocked()
-        Focus.reinitLocked(dialog)
-        -- Repaint the dialog OURSELVES rather than relying on the caller's
-        -- on_change to dirty something. Most pickers rebuild the shelf, which
-        -- repaints the whole stack including this dialog -- but callers whose
-        -- on_change dirties nothing (the launcher-position row outside reader
-        -- mode, where refreshReaderLauncher() early-returns; the chip editor's
-        -- colour row, which only writes a draft) left the value label frozen on
-        -- e-ink. The buttons were firing correctly, but with no repaint the
-        -- dialog read as completely dead. Desktop SDL repaints regardless,
-        -- which is why this only reproduced on device.
-        UIManager:setDirty(dialog, "ui")
-    end
-
-    local function update(delta)
-        value = math.max(min_val, math.min(max_val, value + delta))
-        on_change(value)
-        reinitLocked()
-    end
-
-    local nudge_buttons = {}
-    if large_step then
-        table.insert(nudge_buttons, { text = "-" .. large_step, callback = function() update(-large_step) end })
-    end
-    table.insert(nudge_buttons, { text = "-" .. small_step, callback = function() update(-small_step) end })
-    table.insert(nudge_buttons, { text_func = function() return tostring(value) .. unit end, enabled = false })
-    table.insert(nudge_buttons, { text = "+" .. small_step, callback = function() update(small_step) end })
-    if large_step then
-        table.insert(nudge_buttons, { text = "+" .. large_step, callback = function() update(large_step) end })
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,
-        -- nil keeps ButtonDialog's default centring; a Geom/function moves the
-        -- dialog off whatever it would otherwise obscure (see @param anchor).
-        anchor = anchor,
-        title = title .. ": " .. value .. unit,
-        tap_close_callback = function()
-            if value ~= original_value then
-                value = original_value
-                on_change(value)
-            end
-            if on_close then on_close() end
-        end,
-        buttons = (function()
-            local footer = {
-                {
-                    text = _("Cancel"),
-                    callback = function()
-                        if value ~= original_value then
-                            value = original_value
-                            on_change(value)
-                        end
-                        UIManager:close(dialog)
-                        if on_close then on_close() end
-                    end,
-                },
-                { text = default_label or (_("Default") .. " " .. default_val .. unit), callback = function()
-                    if on_default then
-                        on_default()
-                        UIManager:close(dialog)
-                        if on_close then on_close() end
-                    else
-                        value = default_val; on_change(value); reinitLocked()
-                    end
-                end },
-            }
-            if extra_button then
-                if extra_button.callback then
-                    -- Stateful variant: the button acts on something OTHER than
-                    -- the nudged value (e.g. flipping the reader launcher to the
-                    -- top edge) and stays open, relabelling itself, so the user
-                    -- keeps the live preview while they experiment.
-                    table.insert(footer, {
-                        text_func = extra_button.text_func
-                            or function() return extra_button.text end,
-                        callback = function()
-                            extra_button.callback()
-                            on_change(value)
-                            reinitLocked()
-                        end,
-                    })
-                else
-                    table.insert(footer, {
-                        text = extra_button.text,
-                        callback = function()
-                            value = extra_button.value
-                            on_change(value)
-                            UIManager:close(dialog)
-                            if on_close then on_close() end
-                        end,
-                    })
-                end
-            end
-            table.insert(footer, {
-                text = _("Apply"),
-                is_enter_default = true,
-                callback = function()
-                    UIManager:close(dialog)
-                    if on_close then on_close() end
-                end,
-            })
-            return { nudge_buttons, footer }
-        end)(),
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
-end
-
 -- Tiny centred dialog that lets the user cycle through cover size and
 -- hero size with the bookshelf visible behind. Each cycle saves the new
 -- value in-memory and rebuilds the widget so the preview is realtime;
@@ -3453,6 +5522,30 @@ function Settings:_openLayoutEditor(touchmenu_instance)
     local original_rows    = BookshelfSettings.read("bookshelf_rows")
 
     local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
+
+    -- Preview the thing being edited. These are the COVER GRID's rows and
+    -- columns whatever style is on screen (see the readers below), so over a
+    -- list or spine shelf the reader was adjusting one set of numbers and
+    -- watching another change. Held for the dialog's life and released once,
+    -- in close(), which both exits funnel through -- the dialog is
+    -- dismissable = false, so there is no third way out.
+    local unpinned = false
+    local function unpinCovers()
+        if unpinned then return end
+        unpinned = true
+        if bw and bw.unpinCoverPreview then bw:unpinCoverPreview() end
+        if bw and bw._rebuild then
+            bw:_rebuild()
+            UIManager:setDirty(bw, "ui")
+        end
+    end
+    if bw and bw.pinCoverPreview then
+        bw:pinCoverPreview()
+        if bw._rebuild then
+            bw:_rebuild()
+            UIManager:setDirty(bw, "ui")
+        end
+    end
 
     -- Effective current grid, reading through the widget so an unset (legacy)
     -- value still shows the real column/row count being rendered.
@@ -3509,6 +5602,7 @@ function Settings:_openLayoutEditor(touchmenu_instance)
     end
     local function close()
         UIManager:close(dialog)
+        unpinCovers()
         restoreMenu()
     end
     -- Both exits force the full-quality covers immediately (cancelling the
@@ -3529,9 +5623,29 @@ function Settings:_openLayoutEditor(touchmenu_instance)
         close()
     end
 
+    -- What these two numbers really set is how the screen is DIVIDED, which
+    -- neither label says on its own -- and the shelf switching to covers under
+    -- the dialog needs a reason on screen, or it reads as a bug.
+    local Font_          = require("ui/font")
+    local TextBoxWidget_ = require("ui/widget/textboxwidget")
+    local Size_          = require("ui/size")
+    local Screen_        = require("device").screen
+    local dlg_w  = math.floor(math.min(Screen_:getWidth(), Screen_:getHeight()) * 0.6)
+    local help_w = dlg_w - 2 * Size_.border.window - 2 * Size_.padding.button
+                   - 2 * (Size_.padding.large + Size_.margin.title)
+    local help_widget = TextBoxWidget_:new{
+        text  = _("Rows and columns set how much of the screen the shelf takes; the top panel above fills whatever is left. List and spine shelves use that same space with their own row counts, so covers are shown here while you adjust it."),
+        face  = Font_:getFace("x_smallinfofont"),
+        width = help_w,
+    }
+    help_widget.not_focusable = true
+
     dialog = ButtonDialog:new{
         dismissable = false,  -- explicit Cancel/Accept; tap-outside disabled
-        title = _("Edit shelf size"),
+        title = _("Adjust shelf/top panel size"),
+        title_align = "left",
+        use_info_style = false,
+        _added_widgets = { help_widget },
         width_factor = 0.6,
 
         buttons = {
@@ -3563,73 +5677,25 @@ function Settings:_openLayoutEditor(touchmenu_instance)
         tap_close_callback = cancel,
     }
     if dialog.movable then dialog.movable.ges_events = {} end
+    -- dismissable = false leaves Back unbound (ButtonDialog binds it only for
+    -- dismissable dialogs), so on a keys-only device it did nothing (GitHub
+    -- issue 361). Back is Cancel here: revert and close.
+    local Device = require("device")
+    if Device:hasKeys() then
+        dialog.key_events.BSSizeBack = { { Device.input.group.Back } }
+        dialog.onBSSizeBack = function() cancel() return true end
+    end
+    require("lib/bookshelf_gesture_zones").passSwipesOn(dialog)
     UIManager:show(dialog)
 end
 
--- Bookends-style nudge dialog for the hero font scale. Each tap on -/+ saves
--- the new scale, kicks the live BookshelfWidget rebuild, and refreshes the
--- dialog so the value updates. Cancel reverts to the snapshot taken on open;
--- Default resets to 100; Apply commits and closes.
+-- The top panel's font scale: a size page (_showScaleNudge), the shelf
+-- rebuilt behind it once the taps pause. Cancel puts back the value it
+-- opened on; Default resets to 100; Done keeps it.
 function Settings:_pickFontScale(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local key = "font_scale"
-    local original = BookshelfSettings.read(key, 100)
-    -- See _pickCoverBadgeFontScale for the hide+restore rationale.
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-
-    local function getValue() return BookshelfSettings.read(key, 100) end
-    local function setValue(v)
-        v = math.max(50, math.min(200, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function rebuild()
-        if Settings._bw and Settings._bw._rebuild then
-            Settings._bw:_rebuild()
-            UIManager:setDirty(Settings._bw, "ui")
-        end
-        if touchmenu_instance and touchmenu_instance.updateItems then
-            touchmenu_instance:updateItems()
-        end
-    end
-
-    local dialog
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        rebuild()
-        Focus.reinitLocked(dialog)
-    end
-    local function close()
-        UIManager:close(dialog)
-        restoreMenu()
-    end
-    local function revert()
-        setValue(original)
-        rebuild()
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,  -- nudge-dialog lockdown; see _pickCoverBadgeFontScale
-        title = _("Book detail font scale"),
-        buttons = {
-            {
-                { text = "-10",  callback = function() nudge(-10) end },
-                { text = "-5",   callback = function() nudge(-5)  end },
-                { text_func = function() return tostring(getValue()) .. "%" end,
-                  enabled = false },
-                { text = "+5",   callback = function() nudge(5)   end },
-                { text = "+10",  callback = function() nudge(10)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(100); rebuild(); Focus.reinitLocked(dialog) end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
-        },
-        tap_close_callback = revert,
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+    self:_showScaleNudge(touchmenu_instance, {
+        key = "font_scale", title = _("Top panel font scale"), max = 200, fine = 5,
+    })
 end
 
 -- Hero micro-modules size knob (issue #180). Same nudge-dialog shape as
@@ -3638,129 +5704,19 @@ end
 -- on each module's cell auto-fit (100 = unchanged), so lower renders the modules
 -- smaller with more whitespace. Live preview = the bookshelf rebuild behind.
 function Settings:_pickHeroModuleFontScale(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local key = "hero_module_font_scale"
-    local original = BookshelfSettings.read(key, 100)
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-
-    local function getValue() return BookshelfSettings.read(key, 100) end
-    local function setValue(v)
-        v = math.max(50, math.min(200, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function rebuild()
-        if Settings._bw and Settings._bw._rebuild then
-            Settings._bw:_rebuild()
-            UIManager:setDirty(Settings._bw, "ui")
-        end
-        if touchmenu_instance and touchmenu_instance.updateItems then
-            touchmenu_instance:updateItems()
-        end
-    end
-
-    local dialog
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        rebuild()
-        Focus.reinitLocked(dialog)
-    end
-    local function close()
-        UIManager:close(dialog)
-        restoreMenu()
-    end
-    local function revert()
-        setValue(original)
-        rebuild()
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,
-        title = _("Hero micro-modules font scale"),
-        buttons = {
-            {
-                { text = "-10",  callback = function() nudge(-10) end },
-                { text = "-5",   callback = function() nudge(-5)  end },
-                { text_func = function() return tostring(getValue()) .. "%" end,
-                  enabled = false },
-                { text = "+5",   callback = function() nudge(5)   end },
-                { text = "+10",  callback = function() nudge(10)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(100); rebuild(); Focus.reinitLocked(dialog) end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
-        },
-        tap_close_callback = revert,
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+    self:_showScaleNudge(touchmenu_instance, {
+        key = "hero_module_font_scale", title = _("Module font scale"), max = 200, fine = 5,
+    })
 end
 
--- Bookends-style nudge dialog for the chip-strip font scale. Same shape as
--- _pickFontScale but lives in its own method so the live preview only kicks
--- the rebuild path bookshelf needs and the +/- step sizes can match the
--- user's preferred resolution (1 / 10 here vs 5 / 10 for hero text).
+-- The shelf menu's font scale: a size page as _pickFontScale's, with 1 / 10
+-- steps (5 / 10 for the top panel's).
 function Settings:_pickChipFontScale(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local key = "chip_font_scale"
-    local original = BookshelfSettings.read(key, 100)
-    -- See _pickCoverBadgeFontScale for the hide+restore rationale.
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-
-    local function getValue() return BookshelfSettings.read(key, 100) end
-    local function setValue(v)
-        v = math.max(50, math.min(300, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function rebuild()
-        if self._bw and self._bw._rebuild then
-            self._bw:_rebuild()
-            UIManager:setDirty(self._bw, "ui")
-        end
-        if touchmenu_instance and touchmenu_instance.updateItems then
-            touchmenu_instance:updateItems()
-        end
-    end
-
-    local dialog
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        rebuild()
-        Focus.reinitLocked(dialog)
-    end
-    local function close() UIManager:close(dialog); restoreMenu() end
-    local function revert()
-        setValue(original)
-        rebuild()
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,  -- nudge-dialog lockdown; see _pickCoverBadgeFontScale
+    self:_showScaleNudge(touchmenu_instance, {
+        key = "chip_font_scale", title = _("Shelf menu font scale"), max = 300, fine = 1,
         -- Open below the chip bar, not over it: this dialog resizes the strip.
         anchor = self:_chipBarAnchor(),
-        title = _("Chip bar font scale"),
-        buttons = {
-            {
-                { text = "-10",  callback = function() nudge(-10) end },
-                { text = "-1",   callback = function() nudge(-1)  end },
-                { text_func = function() return tostring(getValue()) .. "%" end,
-                  enabled = false },
-                { text = "+1",   callback = function() nudge(1)   end },
-                { text = "+10",  callback = function() nudge(10)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(100); rebuild(); Focus.reinitLocked(dialog) end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
-        },
-        tap_close_callback = revert,
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+    })
 end
 
 -- The list-view row scale, stepped in ROWS rather than in percent.
@@ -3783,68 +5739,12 @@ end
 --
 -- No `anchor`. _pickChipFontScale opens below the chip bar because it resizes
 -- that strip and would otherwise sit on top of the thing being resized; the
--- rows this one resizes fill the whole shelf, so there is nowhere to hide and
--- the plain centred dialog every other scale picker uses is the honest shape.
+-- rows this one resizes fill the whole shelf, so it opens as the others do,
+-- a slim panel at the bottom.
 function Settings:_pickListFontScale(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local key = "list_font_scale"
-    local original = BookshelfSettings.read(key, 100)
-    -- See _pickCoverBadgeFontScale for the hide+restore rationale.
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-
-    local function getValue() return BookshelfSettings.read(key, 100) end
-    local function setValue(v)
-        v = math.max(50, math.min(300, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function rebuild()
-        if self._bw and self._bw._rebuild then
-            self._bw:_rebuild()
-            UIManager:setDirty(self._bw, "ui")
-        end
-        if touchmenu_instance and touchmenu_instance.updateItems then
-            touchmenu_instance:updateItems()
-        end
-    end
-
-    local dialog
-    -- The same steps as every other text-size nudge on this screen (chip bar,
-    -- cover labels, hero): a fine and a coarse pair. A lone +/-5 matched
-    -- nothing else and read as a different kind of control.
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        rebuild()
-        Focus.reinitLocked(dialog)
-    end
-    local function close() UIManager:close(dialog); restoreMenu() end
-    local function revert()
-        setValue(original)
-        rebuild()
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,  -- nudge-dialog lockdown; see _pickCoverBadgeFontScale
-        title = _("Text size"),
-        buttons = {
-            {
-                { text = "-10",  callback = function() nudge(-10) end },
-                { text = "-1",   callback = function() nudge(-1)  end },
-                { text_func = function() return tostring(getValue()) .. "%" end,
-                  enabled = false },
-                { text = "+1",   callback = function() nudge(1)   end },
-                { text = "+10",  callback = function() nudge(10)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(100); rebuild(); Focus.reinitLocked(dialog) end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
-        },
-        tap_close_callback = revert,
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+    self:_showScaleNudge(touchmenu_instance, {
+        key = "list_font_scale", title = _("Text size"), max = 300, fine = 1,
+    })
 end
 
 -- Nudge dialog for the stack & folder cardboard-label font scale --
@@ -3853,147 +5753,54 @@ end
 -- the other pick functions; 50-300% range so users with very long
 -- Genre / Tag strings (issue #60) can fit more text per card.
 function Settings:_pickStackLabelFontScale(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local key = "stack_label_font_scale"
-    local original = BookshelfSettings.read(key, 100)
-    -- See _pickCoverBadgeFontScale for the hide+restore rationale.
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-
-    local function getValue() return BookshelfSettings.read(key, 100) end
-    local function setValue(v)
-        v = math.max(50, math.min(300, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function rebuild()
-        if self._bw and self._bw._rebuild then
-            self._bw:_rebuild()
-            UIManager:setDirty(self._bw, "ui")
-        end
-        if touchmenu_instance and touchmenu_instance.updateItems then
-            touchmenu_instance:updateItems()
-        end
-    end
-
-    local dialog
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        rebuild()
-        Focus.reinitLocked(dialog)
-    end
-    local function close() UIManager:close(dialog); restoreMenu() end
-    local function revert()
-        setValue(original)
-        rebuild()
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,  -- nudge-dialog lockdown; see _pickCoverBadgeFontScale
-        title = _("Stack & folder label scale"),
-        buttons = {
-            {
-                { text = "-10",  callback = function() nudge(-10) end },
-                { text = "-5",   callback = function() nudge(-5)  end },
-                { text_func = function() return tostring(getValue()) .. "%" end,
-                  enabled = false },
-                { text = "+5",   callback = function() nudge(5)   end },
-                { text = "+10",  callback = function() nudge(10)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(100); rebuild(); Focus.reinitLocked(dialog) end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
-        },
-        tap_close_callback = revert,
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+    self:_showScaleNudge(touchmenu_instance, {
+        key = "stack_label_font_scale", title = _("Stack & folder label scale"), max = 300, fine = 5,
+    })
 end
 
-function Settings:_pickStartMenuFontScale(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local StartMenu    = require("lib/bookshelf_start_menu")
-    local key = "start_menu_font_scale"
-    local original = BookshelfSettings.read(key, 100)
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
+-- Spine text: the titles and authors on spine-out books
+-- (SpineShelf.titleFaceSize). 50-200%: past double a title rarely fits a
+-- spine's run, and the face already shrinks to fit across a thin one.
+function Settings:_pickSpineFontScale(touchmenu_instance)
+    self:_showScaleNudge(touchmenu_instance, {
+        key = "spine_font_scale", title = _("Spine text size"), max = 200, fine = 5,
+    })
+end
 
-    -- Open the start menu as a live preview (same approach as the hero scale
-    -- picker showing the bookshelf behind the dialog). Only open if one is
-    -- not already visible; track whether we opened it so close() can shut it.
-    -- self._bw is always the LIBRARY widget -- buildMenuItems shares one _bw
-    -- global across both hosts, so reaching this setting from inside the
-    -- reader has to go through the reader's own opener instead, or no
-    -- preview appears at all and nudging looks like it does nothing (#297).
+-- _startMenuPreview() -> preview, on_done: the start menu open behind a
+-- size page as its live preview (as the shelf is behind the others), and
+-- closed again after if it was opened for it. Only opened if one is not
+-- already showing. self._bw is always the LIBRARY widget -- buildMenuItems
+-- shares one _bw global across both hosts, so reaching this setting from
+-- inside the reader has to go through the reader's own opener instead, or
+-- no preview appears at all and nudging looks like it does nothing (#297).
+function Settings:_startMenuPreview()
+    local StartMenu = require("lib/bookshelf_start_menu")
     local in_reader = self._plugin and self._plugin.ui and self._plugin.ui.document
-    local opened_preview = false
+    local opened = false
     if not StartMenu._live then
         if in_reader then
             if self._plugin._openReaderStartMenu then
                 self._plugin:_openReaderStartMenu()
-                opened_preview = true
+                opened = true
             end
         elseif self._bw then
             self._bw:_openStartMenu()
-            opened_preview = true
+            opened = true
         end
     end
+    return function() if StartMenu._live then StartMenu._live:_reload() end end,
+        function() if opened and StartMenu._live then StartMenu._live:_close() end end
+end
 
-    local function getValue() return BookshelfSettings.read(key, 100) end
-    local function setValue(v)
-        v = math.max(50, math.min(200, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function refreshPreview()
-        if StartMenu._live then StartMenu._live:_reload() end
-    end
-
-    local dialog
-    local function applyReinit()
-        Focus.reinitLocked(dialog)
-        if dialog.movable then dialog.movable.ges_events = {} end
-        UIManager:setDirty(dialog, "ui")
-    end
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        refreshPreview()
-        applyReinit()
-    end
-    local function close()
-        if opened_preview and StartMenu._live then
-            StartMenu._live:_close()
-        end
-        UIManager:close(dialog)
-        restoreMenu()
-    end
-    local function revert()
-        setValue(original)
-        refreshPreview()
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,
+function Settings:_pickStartMenuFontScale(touchmenu_instance)
+    local preview, on_done = self:_startMenuPreview()
+    self:_nudgePage(touchmenu_instance, {
+        key = "start_menu_font_scale", default = 100, min = 50, max = 200,
+        fine = 5, unit = "%", no_shelf = true,
         title = _("Start menu font scale"),
-        buttons = {
-            {
-                { text = "-10",  callback = function() nudge(-10) end },
-                { text = "-5",   callback = function() nudge(-5)  end },
-                { text_func = function() return tostring(getValue()) .. "%" end,
-                  enabled = false },
-                { text = "+5",   callback = function() nudge(5)   end },
-                { text = "+10",  callback = function() nudge(10)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(100); refreshPreview(); applyReinit() end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
-        },
-        tap_close_callback = revert,
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+        preview = preview, on_done = on_done,
+    })
 end
 
 -- Start menu: the menu itself, then a fenced-off band for the reader-only
@@ -4060,72 +5867,11 @@ function Settings:_startMenuSubItems()
             return T(_("Minimum start menu width: %1 dp"), dp)
         end,
         help_text = _("The start menu is normally only as wide as its longest"
-            .. " label, so short menu text also narrows the micro-module cards."
+            .. " label, so short menu text also narrows the module cards."
             .. " Raise this to widen the panel without lengthening the text."),
         keep_menu_open = true,
         callback = function(touchmenu_instance)
             self:_pickStartMenuMinWidth(touchmenu_instance)
-        end,
-    }
-    -- Lift the in-reader launcher off the screen bottom (#279): another
-    -- plugin's reader status bar can sit exactly where these buttons land.
-    -- Live: the nudge re-registers the launcher on each step, so the glyph and
-    -- its touch zone move together under the dialog.
-    items[#items].separator = true  -- end the menu band
-    -- ── While reading ──────────────────────────────────────────────────────
-    -- Non-tappable greyed heading: KOReader's TouchMenu renders a row whose
-    -- enabled_func() is false in COLOR_DARK_GRAY and ignores taps, so it reads
-    -- as a section label. This makes the reader-only scope of what follows
-    -- VISIBLE, instead of something the user has to infer from help text after
-    -- wondering why the settings appeared to do nothing.
-    items[#items + 1] = {
-        text         = _("While reading"),
-        enabled_func = function() return false end,
-        separator    = false,
-    }
-    -- In-reader launcher (opt-in, off by default): a small persistent button
-    -- in the reader's bottom corner that opens the start menu. Registered at
-    -- reader init, so it takes effect the next time a book is opened.
-    -- Two independent buttons. Each falls back to the old shared
-    -- reader_launcher_button until explicitly set, so existing installs are
-    -- unchanged; once set, the reader decides on its own (no veto from
-    -- start_menu_position = off or the micro-module placement).
-    local RB = require("lib/bookshelf_reader_buttons")
-    items[#items + 1] = {
-        text = _("Show menu button"),
-        help_text = _("Adds the Bookshelf menu button to the reader. Takes effect"
-            .. " the next time you open a book."),
-        checked_func = function() return RB.showMenu() end,
-        callback = function()
-            BookshelfSettings.save("reader_menu_button", not RB.showMenu())
-            refreshReaderLauncher()
-        end,
-    }
-    items[#items + 1] = {
-        text = _("Show micro-modules button"),
-        help_text = _("Adds the micro-modules button to the reader, in the corner"
-            .. " opposite the menu button. Takes effect the next time you open a"
-            .. " book."),
-        checked_func = function() return RB.showModules() end,
-        callback = function()
-            BookshelfSettings.save("reader_modules_button", not RB.showModules())
-            refreshReaderLauncher()
-        end,
-    }
-    items[#items + 1] = {
-        -- Names what it changes, not just what it is: the row sits inside the
-        -- "While reading" band, so the reader-only scope is already on screen.
-        text = _("Launcher button position and size") .. "\xE2\x80\xA6",
-        help_text = _("Position, size, side and which edge the in-reader launcher"
-            .. " buttons sit on. Opens a blank screen showing just the buttons,"
-            .. " so you can see them move as you adjust."),
-        enabled_func = function()
-            -- Only meaningful when at least one launcher is actually painted.
-            return RB.showMenu() or RB.showModules()
-        end,
-        keep_menu_open = true,
-        callback = function(touchmenu_instance)
-            self:_pickLauncherButtons(touchmenu_instance)
         end,
     }
     return items
@@ -4206,7 +5952,7 @@ function Settings:_pickLauncherButtons(touchmenu_instance)
     end
 
     dialog = ButtonDialog:new{
-        dismissable = false, -- nudge-dialog lockdown; see _pickCoverBadgeFontScale
+        dismissable = false, -- nudge-dialog lockdown; see _showScaleNudge
         title = _("Launcher buttons"),
         buttons = {
             {
@@ -4266,6 +6012,7 @@ function Settings:_pickLauncherButtons(touchmenu_instance)
         },
     }
     if dialog.movable then dialog.movable.ges_events = {} end
+    require("lib/bookshelf_gesture_zones").passSwipesOn(dialog)
     UIManager:show(dialog)
     UIManager:setDirty(canvas, "ui")
 end
@@ -4275,82 +6022,14 @@ end
 -- cards too; this decouples the two. Same live-preview shape (and the same
 -- reader-vs-library routing, #297) as _pickStartMenuFontScale.
 function Settings:_pickStartMenuMinWidth(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local StartMenu    = require("lib/bookshelf_start_menu")
-    local key = "start_menu_min_width"
-    local original = BookshelfSettings.read(key, 180)
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-
-    local in_reader = self._plugin and self._plugin.ui and self._plugin.ui.document
-    local opened_preview = false
-    if not StartMenu._live then
-        if in_reader then
-            if self._plugin._openReaderStartMenu then
-                self._plugin:_openReaderStartMenu()
-                opened_preview = true
-            end
-        elseif self._bw then
-            self._bw:_openStartMenu()
-            opened_preview = true
-        end
-    end
-
-    local function getValue() return BookshelfSettings.read(key, 180) end
-    local function setValue(v)
-        -- Same bounds the panel itself clamps to (_panelWidthBounds).
-        v = math.max(120, math.min(600, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function refreshPreview()
-        if StartMenu._live then StartMenu._live:_reload() end
-    end
-
-    local dialog
-    local function applyReinit()
-        Focus.reinitLocked(dialog)
-        if dialog.movable then dialog.movable.ges_events = {} end
-        UIManager:setDirty(dialog, "ui")
-    end
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        refreshPreview()
-        applyReinit()
-    end
-    local function close()
-        if opened_preview and StartMenu._live then
-            StartMenu._live:_close()
-        end
-        UIManager:close(dialog)
-        restoreMenu()
-    end
-    local function revert()
-        setValue(original)
-        refreshPreview()
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,
+    local preview, on_done = self:_startMenuPreview()
+    self:_nudgePage(touchmenu_instance, {
+        -- The same bounds the panel itself clamps to (_panelWidthBounds).
+        key = "start_menu_min_width", default = 180, min = 120, max = 600,
+        fine = 5, big = 20, unit = " dp", no_shelf = true,
         title = _("Minimum start menu width"),
-        buttons = {
-            {
-                { text = "-20",  callback = function() nudge(-20) end },
-                { text = "-5",   callback = function() nudge(-5)  end },
-                { text_func = function() return tostring(getValue()) .. " dp" end,
-                  enabled = false },
-                { text = "+5",   callback = function() nudge(5)   end },
-                { text = "+20",  callback = function() nudge(20)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(180); refreshPreview(); applyReinit() end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
-        },
-        tap_close_callback = revert,
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+        preview = preview, on_done = on_done,
+    })
 end
 
 -- Nudge dialog for the book-detail popup's tab bar (Edit/Description/
@@ -4359,88 +6038,24 @@ end
 -- so there's nothing on-screen to preview -- just persist and let the touch
 -- menu row's own label refresh.
 function Settings:_pickModalTabFontScale(touchmenu_instance)
-    local ButtonDialog = require("ui/widget/buttondialog")
     local ReviewsModal = require("lib/bookshelf_reviews_modal")
-    local key = "modal_tab_font_scale"
-    local original = BookshelfSettings.read(key, 100)
-    -- See _pickCoverBadgeFontScale for the hide+restore rationale.
-    local restoreMenu = self._plugin:hideMenu(touchmenu_instance)
-
-    local function getValue() return BookshelfSettings.read(key, 100) end
-    local function setValue(v)
-        v = math.max(50, math.min(200, v))
-        BookshelfSettings.save(key, v)
-    end
-    local function refresh()
+    self:_showScaleNudge(touchmenu_instance, {
+        key = "modal_tab_font_scale", title = _("Modal tab label font scale"),
+        max = 200, fine = 5,
         -- Live preview: if the book-detail popup is open (this setting is
         -- normally tuned with it open, watching the tab strip), rebuild its
         -- tab strip at the new label size in place. Only that strip changes.
-        local live = ReviewsModal._live
-        if live and not live._dismissed and live.refreshTabBar then
-            live:refreshTabBar()
-        end
-        -- Every font-scale picker here dirties a real on-screen widget in its
-        -- nudge callback; the one that didn't (this one, originally) stalled
-        -- the e-ink refresh pipeline and taps stopped registering (confirmed
-        -- on-device). The shelf rebuild is the proven repaint -- kept even
-        -- though this setting doesn't change the shelf itself.
-        if self._bw and self._bw._rebuild then
-            self._bw:_rebuild()
-            UIManager:setDirty(self._bw, "ui")
-        end
-        if touchmenu_instance and touchmenu_instance.updateItems then
-            touchmenu_instance:updateItems()
-        end
-    end
-
-    local dialog
-    -- ButtonDialog:reinit() is free()+init(), and init() unconditionally
-    -- rebuilds self.movable as a FRESH MovableContainer with its default
-    -- drag/hold/pan gestures -- discarding the lockdown below. Without
-    -- re-clearing it here, the second nudge's Focus.reinit() silently
-    -- restores dragging, and a tap on the closely-packed -/+ buttons that
-    -- lingers a touch too long gets claimed by the movable's hold/pan
-    -- handling instead of the button, wedging the touch state machine
-    -- (confirmed on-device: a detected tap with no callback firing, then
-    -- all further input going quiet).
-    local function reinitLocked()
-        Focus.reinitLocked(dialog)
-        if dialog.movable then dialog.movable.ges_events = {} end
-    end
-    local function nudge(delta)
-        setValue(getValue() + delta)
-        refresh()
-        reinitLocked()
-    end
-    local function close() UIManager:close(dialog); restoreMenu() end
-    local function revert()
-        setValue(original)
-        refresh()
-    end
-
-    dialog = ButtonDialog:new{
-        dismissable = false,  -- nudge-dialog lockdown; see _pickCoverBadgeFontScale
-        title = _("Modal tab label font scale"),
-        buttons = {
-            {
-                { text = "-10",  callback = function() nudge(-10) end },
-                { text = "-5",   callback = function() nudge(-5)  end },
-                { text_func = function() return tostring(getValue()) .. "%" end,
-                  enabled = false },
-                { text = "+5",   callback = function() nudge(5)   end },
-                { text = "+10",  callback = function() nudge(10)  end },
-            },
-            {
-                { text = _("Cancel"), callback = function() revert(); close() end },
-                { text = _("Default"),
-                  callback = function() setValue(100); refresh(); reinitLocked() end },
-                { text = _("Apply"), is_enter_default = true, callback = close },
-            },
-        },
-        tap_close_callback = revert,
-    }
-    if dialog.movable then dialog.movable.ges_events = {} end
-    UIManager:show(dialog)
+        -- The shelf rebuild after it is kept even though this setting does not
+        -- change the shelf: this picker once dirtied nothing on screen, which
+        -- stalled the e-ink refresh pipeline and stopped taps registering
+        -- (confirmed on-device).
+        preview = function()
+            local live = ReviewsModal._live
+            if live and not live._dismissed and live.refreshTabBar then
+                live:refreshTabBar()
+            end
+        end,
+    })
 end
 
 -- Bookshelf UI font picker -- reuses the hero line editor's font picker
@@ -4467,7 +6082,7 @@ end
 -- _textSizeSubItems() -- single home for every font-scale knob in the
 -- plugin (issue #60). Pre-#60 these were scattered: Hero in Edit hero
 -- card, Cover badges in Cover display, Expanded shelf labels in
--- Expanded shelf, Chip bar in Tabs..., and stack/folder labels weren't
+-- Expanded shelf, Shelf menu in Tabs..., and stack/folder labels weren't
 -- configurable at all. Bringing them under one Settings menu makes the
 -- "where do I dial X smaller?" question single-answer.
 function Settings:_textSizeSubItems()
@@ -4497,10 +6112,11 @@ function Settings:_textSizeSubItems()
         -- ── shelf ──
         -- Sizes the label strip under covers on BOTH surfaces since the 4.0
         -- unification (the key keeps its historical name).
-        row(_("Cover labels"),          "expanded_shelf_font_scale", 100, "_pickExpandedShelfFontScale"),
+        row(_("Cover captions"),        "expanded_shelf_font_scale", 100, "_pickExpandedShelfFontScale"),
         row(_("Cover badges"),          "cover_badge_font_scale",    100, "_pickCoverBadgeFontScale"),
         row(_("Stack & folder labels"), "stack_label_font_scale",    100, "_pickStackLabelFontScale"),
-        row(_("Chip bar"),              "chip_font_scale",           100, "_pickChipFontScale"),
+        row(_("Spine text"),            "spine_font_scale",          100, "_pickSpineFontScale"),
+        row(_("Shelf menu"),              "chip_font_scale",           100, "_pickChipFontScale"),
         -- Adjacent to the chip bar because a list row is built to the same
         -- shape -- same face, same base size, same band arithmetic
         -- (lib/bookshelf_band_metrics.lua) -- and at 100 on both they render
@@ -4516,9 +6132,9 @@ function Settings:_textSizeSubItems()
             return r
         end)(),
         -- ── hero area ──
-        row(HERO_BOOK .. _("Hero card"),         "font_scale",             100, "_pickFontScale"),
+        row(HERO_BOOK .. _("Top panel"),         "font_scale",             100, "_pickFontScale"),
         (function()
-            local r = row(HERO_GRID .. _("Hero micro-modules"), "hero_module_font_scale", 100, "_pickHeroModuleFontScale")
+            local r = row(HERO_GRID .. _("Modules"), "hero_module_font_scale", 100, "_pickHeroModuleFontScale")
             r.separator = true  -- end the hero band
             return r
         end)(),
@@ -4539,7 +6155,7 @@ function Settings:_pickImageLibraryPath(touchmenu_instance)
     local PathChooser = require("ui/widget/pathchooser")
     local ImageSource = require("lib/bookshelf_image_source")
     local start_path = ImageSource.getImageLibraryPath()
-        or G_reader_settings:readSetting("home_dir") or "/"
+        or require("lib/bookshelf_home_dir").get() or "/"
     UIManager:show(PathChooser:new{
         title            = _("Choose image library folder"),
         path             = start_path,
@@ -4577,18 +6193,20 @@ function Settings:_pickLatestDepth()
 end
 
 function Settings:_pickCoverCacheBudget(touchmenu_instance)
-    local current = BookshelfSettings.read("cover_cache_mb") or 24
+    local SCC = require("lib/bookshelf_scaled_cover_cache")
+    local default = SCC.deviceDefaultBudgetMB()
+    local current = BookshelfSettings.read("cover_cache_mb") or default
     UIManager:show(SpinWidget:new{
         value      = current,
         value_min  = 8,
         value_max  = 128,
         value_step = 8,
-        default_value = 24,
+        default_value = default,
         unit       = _("MB"),
         title_text = _("Cover cache budget"),
-        info_text  = _("Memory budget for ready-scaled book covers (MB)."
+        info_text  = T(_("Memory budget for ready-scaled book covers (MB)."
                         .. " Higher = smoother paging and preloading, more RAM."
-                        .. " Default 24 MB."),
+                        .. " Default %1 MB on this device."), default),
         callback   = function(spin)
             BookshelfSettings.save("cover_cache_mb", spin.value)
             -- Apply immediately so the change takes effect without a restart
@@ -4628,226 +6246,146 @@ function Settings:_about()
     -- the clipboard receive on tap.
     local GITHUB_URL_DISPLAY = "github.com/hhoangg/kindleui.koplugin"
     local GITHUB_URL         = "https://github.com/hhoangg/kindleui.koplugin"
+    -- The user guide, first: it answers more questions than the repo does.
+    local DOCS_URL_DISPLAY   = "andyhazz.github.io/bookshelf-docs"
+    local DOCS_URL           = "https://andyhazz.github.io/bookshelf-docs/"
 
-    local Device           = require("device")
-    local Screen           = Device.screen
-    local Font             = require("ui/font")
-    local Geom             = require("ui/geometry")
-    local Size             = require("ui/size")
-    local Blitbuffer       = require("ffi/blitbuffer")
-    local FrameContainer   = require("ui/widget/container/framecontainer")
-    local CenterContainer  = require("ui/widget/container/centercontainer")
-    local MovableContainer = require("ui/widget/container/movablecontainer")
-    local InputContainer   = require("ui/widget/container/inputcontainer")
+    local Screen           = require("device").screen
     local VerticalGroup    = require("ui/widget/verticalgroup")
     local VerticalSpan     = require("ui/widget/verticalspan")
     local TextBoxWidget    = require("ui/widget/textboxwidget")
-    local TextWidget       = require("ui/widget/textwidget")
-    local GestureRange     = require("ui/gesturerange")
+    local TextWidget       = require("lib/bookshelf_colour_text")
+    local LinkPanel        = require("lib/bookshelf_link_panel")
 
-    local sw, sh = Screen:getWidth(), Screen:getHeight()
-    -- Frame target: ~75% of width on phone-sized portraits, capped so it
-    -- doesn't sprawl on landscape / tablet sizes.
-    local frame_w = math.min(math.floor(sw * 0.8), Screen:scaleBySize(420))
-    -- Inner padding: Size.padding.large (10dp) reads as cramped at this
-    -- frame size; the text edges sit ~1mm from the rounded border on
-    -- PW5. Scale up to ~24dp -- still snug but visibly breathable.
-    local FRAME_PAD = Screen:scaleBySize(24)
-    local content_w = frame_w - FRAME_PAD * 2
+    -- The panel (frame, padding, tap outside and Back to close) is
+    -- LinkPanel's, shared with the add-pack panels.
+    LinkPanel.show{ pad_top = 0.5, build = function(content_w)
+        local column = VerticalGroup:new{ align = "center" }
 
-    local column = VerticalGroup:new{ align = "center" }
-
-    -- Logo at the top, centred. The PNG is 900x380 (2.37:1) with a
-    -- transparent background, so we MUST pass alpha=true -- the
-    -- default (alpha=false) ignores the alpha channel and renders the
-    -- transparent area as opaque black. Width caps at content_w or
-    -- ~220dp, whichever is smaller; height is derived from the image's
-    -- native aspect so the widget doesn't reserve a tall square box
-    -- with empty vertical bands above and below the actual logo.
-    local LOGO_NATIVE_W, LOGO_NATIVE_H = 900, 380
-    if plugin_dir then
-        local logo_path = plugin_dir .. "/assets/bookshelf-logo.png"
-        local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
-        if ok_lfs and lfs and lfs.attributes and lfs.attributes(logo_path) then
-            local ImageWidget = require("ui/widget/imagewidget")
-            local logo_w = math.min(content_w, Screen:scaleBySize(220))
-            local logo_h = math.floor(logo_w * LOGO_NATIVE_H / LOGO_NATIVE_W)
-            column[#column + 1] = ImageWidget:new{
-                file         = logo_path,
-                width        = logo_w,
-                height       = logo_h,
-                scale_factor = 0,
-                alpha        = true,
-            }
-            column[#column + 1] = VerticalSpan:new{ width = Size.padding.default }
-        end
-    end
-
-    -- Version-only line below the logo. "Bookshelf" would duplicate the
-    -- name baked into the logo; the version digits stand alone. Sourced
-    -- live from _meta.lua so any release that touches version=... in
-    -- that file flows through automatically -- there's no other
-    -- string to keep in sync.
-    -- ── this plugin ─────────────────────────────────────────────────────────
-    local ver_face = BFont:getFace("cfont", 16)
-    column[#column + 1] = TextWidget:new{
-        text = "v" .. version,
-        face = ver_face,
-        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.large }
-
-    local desc_face = BFont:getFace("cfont", 15)
-    column[#column + 1] = TextBoxWidget:new{
-        text      = description,
-        face      = desc_face,
-        width     = content_w,
-        alignment = "center",
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.large }
-
-    -- ── who made it ─────────────────────────────────────────────────────────
-    --
-    -- Kept to two lines. An About box is read once, and a reader looking for
-    -- "whose is this and where do I complain" is not helped by a paragraph.
-    local by_face = BFont:getFace("cfont", 15)
-    column[#column + 1] = TextWidget:new{
-        text = _("by hhoangg"),
-        face = by_face,
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.small }
-    column[#column + 1] = TextWidget:new{
-        text = "ko-fi.com/hhoangg",
-        face = BFont:getFace("cfont", 14),
-        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.large }
-
-    -- ── what it is built on ─────────────────────────────────────────────────
-    --
-    -- Order is deliberate and it is the order of dependency, not of credit:
-    -- this plugin, then the reader it is a plugin FOR, then the plugin it is a
-    -- fork OF. A reader who wants to know what they are running reads down.
-    --
-    -- The rule separates "this" from "what this stands on" so the version above
-    -- is never mistaken for KOReader's -- which is the one number people
-    -- actually go looking for in an About box.
-    local LineWidget = require("ui/widget/linewidget")
-    column[#column + 1] = LineWidget:new{
-        background = Blitbuffer.COLOR_LIGHT_GRAY,
-        dimen = Geom:new{ w = math.floor(content_w * 0.5), h = Size.line.thin },
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.default }
-
-    local stack_label_face = BFont:getFace("cfont", 13)
-    local stack_face       = BFont:getFace("cfont", 14)
-    column[#column + 1] = TextWidget:new{
-        text = _("Built on"),
-        face = stack_label_face,
-        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.small }
-
-    -- KOReader's own version, read from KOReader rather than guessed. It is
-    -- normalised because getCurrentRevision returns the raw git describe, which
-    -- on a release build is long and on a dev build is longer.
-    local ko_version = "?"
-    do
-        local ok_v, Version = pcall(require, "version")
-        if ok_v and Version then
-            local ok_n, v = pcall(function() return Version:getNormalizedCurrentVersion() end)
-            if ok_n and v then ko_version = tostring(v) end
-        end
-    end
-    column[#column + 1] = TextWidget:new{
-        text = "KOReader  " .. ko_version,
-        face = stack_face,
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.small }
-
-    -- The fork's origin. Named with its author because that is the whole point
-    -- of saying it, and with the upstream release this build was merged from --
-    -- which the plugin's own version deliberately does not encode.
-    column[#column + 1] = TextWidget:new{
-        text = "bookshelf.koplugin  " .. (meta and meta.upstream_version or "v4.3.5"),
-        face = stack_face,
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.small }
-    column[#column + 1] = TextWidget:new{
-        text = _("by AndyHazz"),
-        face = BFont:getFace("cfont", 13),
-        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.small }
-    column[#column + 1] = TextWidget:new{
-        text = "AGPL-3.0",
-        face = BFont:getFace("cfont", 13),
-        fgcolor = Blitbuffer.COLOR_DARK_GRAY,
-    }
-    column[#column + 1] = VerticalSpan:new{ width = Size.padding.large }
-
-    local Button = require("ui/widget/button")
-    column[#column + 1] = Button:new{
-        text       = GITHUB_URL_DISPLAY,
-        bordersize = 0,
-        padding    = 0,
-        margin     = 0,
-        text_font_face = "cfont",
-        text_font_size = 14,
-        callback   = open_github,
-    }
-
-    -- Frame styling matches the other Bookshelf modals (chip editor,
-    -- hero line editor): default Size.border.window thickness (thicker
-    -- than Size.border.thin) and Size.radius.window for rounded
-    -- corners. Earlier the popup used thin + square, which read as
-    -- subtly out-of-family next to the rest of the plugin's dialogs.
-    -- Per-side padding: tighter at the top because the BOOKSHELF logo's
-    -- bold glyphs carry their own visual mass and don't need as much
-    -- breathing room above them. Equal padding made the popup read as
-    -- top-heavy in the screenshot. Bottom keeps the full FRAME_PAD so
-    -- the URL has the same air the description gets.
-    local frame = FrameContainer:new{
-        radius        = Size.radius.window,
-        padding       = FRAME_PAD,
-        padding_top   = math.floor(FRAME_PAD * 0.5),
-        margin        = 0,
-        background    = Blitbuffer.COLOR_WHITE,
-        column,
-    }
-
-    local dialog
-    dialog = InputContainer:new{
-        align = "center",
-        dimen = Geom:new{ x = 0, y = 0, w = sw, h = sh },
-        CenterContainer:new{
-            dimen = Geom:new{ w = sw, h = sh },
-            MovableContainer:new{ frame },
-        },
-    }
-    if Device:isTouchDevice() then
-        dialog.ges_events = {
-            TapClose = { GestureRange:new{
-                ges   = "tap",
-                range = Geom:new{ x = 0, y = 0, w = sw, h = sh },
-            } },
-        }
-        dialog.onTapClose = function(self_d, _arg, ges_ev)
-            if not frame.dimen or ges_ev.pos:notIntersectWith(frame.dimen) then
-                UIManager:close(self_d)
+        -- Logo at the top, centred. The PNG is 900x380 (2.37:1) with a
+        -- transparent background, so we MUST pass alpha=true -- the
+        -- default (alpha=false) ignores the alpha channel and renders the
+        -- transparent area as opaque black. Width caps at content_w or
+        -- ~220dp, whichever is smaller; height is derived from the image's
+        -- native aspect so the widget doesn't reserve a tall square box
+        -- with empty vertical bands above and below the actual logo.
+        local LOGO_NATIVE_W, LOGO_NATIVE_H = 900, 380
+        if plugin_dir then
+            local logo_path = plugin_dir .. "/assets/bookshelf-logo.png"
+            local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
+            if ok_lfs and lfs and lfs.attributes and lfs.attributes(logo_path) then
+                local ImageWidget = require("ui/widget/imagewidget")
+                local logo_w = math.min(content_w, Screen:scaleBySize(220))
+                local logo_h = math.floor(logo_w * LOGO_NATIVE_H / LOGO_NATIVE_W)
+                column[#column + 1] = ImageWidget:new{
+                    file         = logo_path,
+                    width        = logo_w,
+                    height       = logo_h,
+                    scale_factor = 0,
+                    alpha        = true,
+                    -- Invert with the rest of the screen in night mode. The
+                    -- default keeps an image's own colours, which left a white
+                    -- box with the black logo in it on the dark frame; the logo
+                    -- is line art, so inverted it reads white on dark.
+                    original_in_nightmode = false,
+                }
+                column[#column + 1] = VerticalSpan:new{ width = Space.padding.default }
             end
-            return true
         end
-    end
-    if Device:hasKeys() then
-        dialog.key_events = { Close = { { Device.input.group.Back } } }
-        dialog.onClose = function(self_d)
-            UIManager:close(self_d)
-            return true
-        end
-    end
 
-    UIManager:show(dialog)
+        -- Version-only line below the logo. "Bookshelf" would duplicate the
+        -- name baked into the logo; the version digits stand alone. Sourced
+        -- live from _meta.lua so any release that touches version=... in
+        -- that file flows through automatically -- there's no other
+        -- string to keep in sync.
+        local ver_face, ver_bold = BFont:getFace("cfont", 16)
+        column[#column + 1] = TextWidget:new{
+            text = "v" .. version,
+            face = ver_face,
+            bold = ver_bold,
+        }
+        -- A SECOND COPY INSTALLED, which KOReader will also be running.
+        --
+        -- Every directory ending .koplugin in either lookup path is loaded, with
+        -- no check for a name already seen, so a leftover copy runs alongside the
+        -- real one. The reader's symptom is this screen and "check for updates"
+        -- disagreeing about the version while every update reports success --
+        -- they update one copy and run the other. Said here because this is the
+        -- screen they are looking at when they notice.
+        do
+            local ok_u, Updater = pcall(require, "lib/bookshelf_updater")
+            local others = (ok_u and Updater.otherCopies) and Updater.otherCopies() or {}
+            if #others > 0 then
+                column[#column + 1] = VerticalSpan:new{ width = Space.padding.large }
+                local warn_face = BFont:getFace("cfont", 14)
+                column[#column + 1] = TextBoxWidget:new{
+                    text = T(_("Another copy of Bookshelf is installed and is also "
+                        .. "being loaded:\n%1\n\nRemove it and restart, or updates "
+                        .. "may appear to do nothing."), table.concat(others, "\n")),
+                    face      = warn_face,
+                    width     = content_w,
+                    alignment = "center",
+                }
+            end
+        end
+        column[#column + 1] = VerticalSpan:new{ width = Space.padding.large }
+        local desc_face, desc_bold = BFont:getFace("cfont", 16)
+        column[#column + 1] = TextBoxWidget:new{
+            text      = description,
+            face      = desc_face,
+            bold      = desc_bold,
+            width     = content_w,
+            alignment = "center",
+        }
+        column[#column + 1] = VerticalSpan:new{ width = Space.padding.large }
+        -- This fork's own lines: who maintains it, and what it is built on.
+        do
+            local Blitbuffer = require("ffi/blitbuffer")
+            local face15, bold15 = BFont:getFace("cfont", 15)
+            column[#column + 1] = TextWidget:new{ text = _("by hhoangg"), face = face15, bold = bold15 }
+            column[#column + 1] = VerticalSpan:new{ width = Space.padding.default }
+            column[#column + 1] = TextWidget:new{
+                text = "ko-fi.com/hhoangg",
+                face = (BFont:getFace("cfont", 14)),
+                fgcolor = Blitbuffer.COLOR_DARK_GRAY,
+            }
+            column[#column + 1] = VerticalSpan:new{ width = Space.padding.large }
+
+            local ko_version = "?"
+            local ok_v, Version = pcall(require, "version")
+            if ok_v and Version then
+                local ok_n, v = pcall(function() return Version:getNormalizedCurrentVersion() end)
+                if ok_n and v then ko_version = tostring(v) end
+            end
+            local small = (BFont:getFace("cfont", 13))
+            local mid   = (BFont:getFace("cfont", 14))
+            column[#column + 1] = TextWidget:new{ text = _("Built on"), face = small, fgcolor = Blitbuffer.COLOR_DARK_GRAY }
+            column[#column + 1] = VerticalSpan:new{ width = Space.padding.default }
+            column[#column + 1] = TextWidget:new{ text = "KOReader  " .. ko_version, face = mid }
+            column[#column + 1] = VerticalSpan:new{ width = Space.padding.default }
+            column[#column + 1] = TextWidget:new{
+                text = "bookshelf.koplugin  " .. ((meta and meta.upstream_version) or "v4.3.5"),
+                face = mid,
+            }
+            column[#column + 1] = TextWidget:new{ text = _("by AndyHazz"), face = small, fgcolor = Blitbuffer.COLOR_DARK_GRAY }
+            column[#column + 1] = TextWidget:new{ text = "AGPL-3.0", face = small, fgcolor = Blitbuffer.COLOR_DARK_GRAY }
+            column[#column + 1] = VerticalSpan:new{ width = Space.padding.large }
+        end
+        -- Tappable URLs (they open, or are copied where there is no browser),
+        -- and the user guide's as a QR code above its link, to open it on a
+        -- phone from an e-reader with no browser (maintainer, 2026-10-31).
+        local qr = LinkPanel.qr(DOCS_URL, math.min(content_w, LinkPanel.qrSide()))
+        if qr then
+            column[#column + 1] = qr
+            column[#column + 1] = VerticalSpan:new{ width = Space.padding.default }
+        end
+        column[#column + 1] = LinkPanel.linkButton(DOCS_URL_DISPLAY, DOCS_URL)
+        column[#column + 1] = VerticalSpan:new{ width = Space.padding.default }
+        column[#column + 1] = LinkPanel.linkButton(GITHUB_URL_DISPLAY, GITHUB_URL)
+        -- Tighter at the top (pad_top): the logo's bold glyphs carry their own
+        -- visual mass and don't need as much room above them.
+        return { column }
+    end }
 end
 
 -- _updateSubItems() — drill-down menu for the in-app updater. Mirrors
@@ -4940,7 +6478,7 @@ function Settings:_updateSubItems()
                     callback = function() if plugin then plugin:installDevBranch() end end,
                 },
                 {
-                    text           = _("Reset to latest stable release"),
+                    text = ICON_RESET .. _("Reset to latest stable release"),
                     keep_menu_open = true,
                     callback       = function() if plugin then plugin:resetToStableRelease() end end,
                 },
@@ -4958,6 +6496,20 @@ function Settings:_updateSubItems()
                     end,
                     enabled_func   = function() return false end,
                     keep_menu_open = true,
+                    separator      = true,
+                },
+                {
+                    -- For pack makers: a pack alone on the shelves, to
+                    -- adjust before giving it out (lib/bookshelf_pack_editor).
+                    text = _("Pack editor\xE2\x80\xA6"),
+                    callback = function(touchmenu_instance)
+                        if touchmenu_instance then UIManager:close(touchmenu_instance) end
+                        local ok_bw, BW = pcall(require, "lib/bookshelf_widget")
+                        local bw = (ok_bw and BW.live) or self._bw
+                        UIManager:nextTick(function()
+                            require("lib/bookshelf_pack_editor").choose(bw)
+                        end)
+                    end,
                 },
             },
         },
@@ -4991,12 +6543,12 @@ function Settings:_tabsMenuItems()
         UIManager_ref:close(container, "ui")
     end
 
-    -- Chip bar font scale moved to Settings -> Text size (#60).
+    -- Shelf menu font scale moved to Settings -> Text size (#60).
     local items = {
         {
-            text = _("Flexible chip widths"),
-            help_text = _("Off: every chip gets the same width. On: each "
-                .. "chip is sized to its label, so single-icon chips stay "
+            text = _("Flexible shelf widths"),
+            help_text = _("Off: every shelf gets the same width. On: each "
+                .. "shelf is sized to its label, so single-icon shelves stay "
                 .. "narrow and longer text labels get more room. Falls "
                 .. "back to equal widths when natural sizes don't fit."),
             checked_func   = function()
@@ -5011,7 +6563,7 @@ function Settings:_tabsMenuItems()
         },
         {
             text = _("Uppercase labels"),
-            help_text = _("On: chip labels and the drill breadcrumb are shown"
+            help_text = _("On: shelf names and the drill breadcrumb are shown"
                 .. " in capitals, the default look. Off: each label reads"
                 .. " exactly as you typed it, so \"Sci-Fi\" stays \"Sci-Fi\"."),
             checked_func   = function()
@@ -5023,12 +6575,64 @@ function Settings:_tabsMenuItems()
                 BookshelfSettings.save("chip_uppercase_labels", not on)
                 rebuild()
             end,
+        },
+        {
+            -- Issue 514: every shelf one tap away, rather than paging.
+            text_func = function()
+                local n = require("lib/bookshelf_widget").chipRows()
+                return T(_("Rows: %1"), n)
+            end,
+            help_text = _("One row turns pages when the shelves do not fit."
+                .. " Two or three rows spread the shelves over them; the"
+                .. " menu only pages if they still do not fit."),
+            sub_item_table_func = function()
+                local out = {}
+                for n = 1, require("lib/bookshelf_widget").CHIP_ROWS_MAX do
+                    out[#out + 1] = {
+                        text = tostring(n),
+                        radio = true,
+                        keep_menu_open = true,
+                        checked_func = function()
+                            return require("lib/bookshelf_widget").chipRows() == n
+                        end,
+                        callback = function()
+                            BookshelfSettings.save("chip_rows", n)
+                            rebuild()
+                        end,
+                    }
+                end
+                return out
+            end,
+        },
+        {
+            text = _("Rounded corners"),
+            help_text = _("Rounds the shelf menu's corners. A selected"
+                .. " currently reading or micro modules button keeps its"
+                .. " top corner square. Drilled into a shelf, the left end of"
+                .. " the breadcrumb is rounded."),
+            checked_func   = function()
+                return BookshelfSettings.nilOrTrue("chip_round_corners")
+            end,
+            keep_menu_open = true,
+            callback = function()
+                local on = BookshelfSettings.nilOrTrue("chip_round_corners")
+                BookshelfSettings.save("chip_round_corners", not on)
+                rebuild()
+            end,
             separator = true,
         },
+        -- The shelf list follows, and every one of those rows hides its
+        -- editor behind a long press. Readers were not finding it (Reddit
+        -- feedback), which is not surprising: nothing on screen says so.
+        --
     }
     local tabs = TabModel.load()
     for _i, tab in ipairs(tabs) do
         local tab_id = tab.id
+        -- Sub-shelves live inside their shelf of shelves (long-press a tile
+        -- there to edit one), not in this list of the strip's shelves; a
+        -- card's own shelf is edited from its card.
+        if not tab.parent and not TabModel.isCardOnly(tab) then
         items[#items + 1] = {
             keep_menu_open = true,
             text_func = function()
@@ -5047,7 +6651,17 @@ function Settings:_tabsMenuItems()
                 end
                 return true
             end,
+            -- Tap EDITS. Editing is what a reader opens this menu to do, and
+            -- it used to be the hidden half of the pair: a tap toggled the
+            -- shelf on or off and nothing advertised the long-press except a
+            -- line above the list, which is read before the shelves rather
+            -- than while looking at one (maintainer). The checkbox still
+            -- shows whether a shelf is on; the long-press is what changes it.
             callback = function(touchmenu_instance)
+                hideParentMenu(touchmenu_instance)
+                Editor:editTab(tab_id, { on_change = function() rebuild() end })
+            end,
+            hold_callback = function(touchmenu_instance)
                 local fresh = TabModel.load()
                 for _i, t in ipairs(fresh) do
                     if t.id == tab_id then
@@ -5061,43 +6675,38 @@ function Settings:_tabsMenuItems()
                     touchmenu_instance:updateItems()
                 end
             end,
-            hold_callback = function(touchmenu_instance)
-                hideParentMenu(touchmenu_instance)
-                Editor:editTab(tab_id, { on_change = function() rebuild() end })
-            end,
         }
+        end
     end
 
+    -- The hint goes at the FOOT of the list, not above it: a reader who has
+    -- just read down their shelves is looking at the rows it describes, where
+    -- one placed first is read before there is anything to apply it to. Still
+    -- a disabled row rather than help_text, for the reason the pair further up
+    -- this file gives: help_text costs a tap to read, and the whole problem is
+    -- a reader who does not know there is anything to look for.
+    items[#items + 1] = {
+        text = _("Tap a shelf to edit it. Long-press to show or hide it."),
+        enabled = false,
+    }
     -- Footer: add a new custom tab and open its editor immediately.
     items[#items + 1] = {
-        text = _("+ Add new chip"),
+        text = _("+ Add new shelf"),
         callback = function(touchmenu_instance)
-            -- Generate a unique custom_N id.
+            -- A new shelf: no source yet, pending until the editor saves it
+            -- (TabModel.newTab); backing out of the editor removes it.
             local fresh = TabModel.load()
-            local n = 1
-            while true do
-                local candidate = "custom_" .. n
-                local taken = false
-                for _i, t in ipairs(fresh) do
-                    if t.id == candidate then taken = true; break end
-                end
-                if not taken then break end
-                n = n + 1
-            end
-            local new_id = "custom_" .. n
-            local new_tab = {
-                id            = new_id,
-                label         = _("New chip"),
-                icon          = nil,
-                source        = { kind = "all" },
-                filter        = {},
-                sort_priority = { { key = "title", reverse = false } },
-                enabled       = true,
-            }
+            local new_tab = TabModel.newTab(fresh, _("New shelf"))
+            local new_id = new_tab.id
             fresh[#fresh + 1] = new_tab
             TabModel.save(fresh)
             hideParentMenu(touchmenu_instance)
-            Editor:editTab(new_id, { on_change = function() rebuild() end })
+            -- Same as the editor's own "+": choose the source first, since it
+            -- is what the chip is FOR and what gives it its name.
+            Editor:editTab(new_id, {
+                on_change = function() rebuild() end,
+                pick_source_first = true,
+            })
         end,
     }
 

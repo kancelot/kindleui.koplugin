@@ -47,12 +47,16 @@ t.test("the resolver reads no settings at all", function()
     assert(not src:match("require"), "the resolver must stay dependency-free")
 end)
 
-t.test("the chip override accepts the three modes and nothing else", function()
+t.test("the chip override accepts the four modes and nothing else", function()
     eq(ViewMode.chipOverride(ViewMode.LIST), ViewMode.LIST)
     eq(ViewMode.chipOverride(ViewMode.COVERS), ViewMode.COVERS)
     -- Auto is a STORED value now: unset means covers (the maintainer's
     -- reversal of the original default), so Auto has to be sayable.
     eq(ViewMode.chipOverride(ViewMode.AUTO), ViewMode.AUTO)
+    -- Spines is a pin like the others; Auto never lands on it.
+    eq(ViewMode.chipOverride(ViewMode.SPINES), ViewMode.SPINES)
+    eq(ViewMode.effective(true, true) == ViewMode.SPINES, false)
+    eq(ViewMode.effective(false, false) == ViewMode.SPINES, false)
     eq(ViewMode.chipOverride(nil), nil)
     eq(ViewMode.chipOverride("grid-of-the-future"), nil,
         "a value from a later release must degrade to the default, not crash")
@@ -70,6 +74,34 @@ t.test("isList answers the mode, not truthiness", function()
     assert(ViewMode.isList(ViewMode.LIST))
     assert(not ViewMode.isList(ViewMode.COVERS))
     assert(not ViewMode.isList(nil))
+end)
+
+
+
+-- ── chipPin: absence is an answer, not a missing one ───────────────────────
+--
+-- Covers is stored as nil (it is the default), so code asking "which mode is
+-- this chip in?" must not read nil as "no opinion". chipOverride is for the
+-- other question, "is a recognised value stored?".
+
+t.test("chipPin: absence resolves to covers", function()
+    eq(ViewMode.chipPin(nil), ViewMode.COVERS)
+end)
+
+t.test("chipPin: an explicit covers reads the same as absence", function()
+    eq(ViewMode.chipPin(ViewMode.COVERS), ViewMode.chipPin(nil))
+end)
+
+t.test("chipPin: a real pin comes back unchanged", function()
+    for _, m in ipairs({ ViewMode.LIST, ViewMode.AUTO, ViewMode.SPINES }) do
+        eq(ViewMode.chipPin(m), m)
+    end
+end)
+
+t.test("chipPin: an unrecognised value degrades to covers, never through", function()
+    -- A chip written by a later release must not reach a renderer as a mode
+    -- it has no branch for.
+    eq(ViewMode.chipPin("teleportation"), ViewMode.COVERS)
 end)
 
 t.done()

@@ -45,8 +45,6 @@
 
 local InputDialog = require("ui/widget/inputdialog")
 local UIManager   = require("ui/uimanager")
-local Focus       = require("lib/bookshelf_focus")
-local FontList    = require("fontlist")
 local Screen      = require("device").screen
 local _           = require("lib/bookshelf_i18n").gettext
 
@@ -85,27 +83,50 @@ local function cycleNext(list, current)
     return list[1]
 end
 
+-- Bar style names as the Bar style button shows them: bookends' labels
+-- (bookends_line_editor.lua), so a style reads the same in both plugins.
+-- Looked up at call time so a language switch takes effect. An id with no
+-- label (the radial dials the editor does not offer, a style the painter
+-- gains later) shows as itself.
+local function barStyleLabel(id)
+    local labels = {
+        bordered = _("Bordered"), solid = _("Solid"), rounded = _("Rounded"),
+        metro = _("Metro"), wavy = _("Wave"), pacman = _("Pacman"),
+    }
+    return labels[id] or id
+end
+
 local ALIGN_CYCLE  = { "left", "center", "right" }
+-- Justification is offered only where the renderer understands it: the hero
+-- description's TextBoxWidget can set KOReader's `justified` flag, while list
+-- rows and cover labels draw with their own alignment containers. Keeping the
+-- extra state behind spec.justify means those surfaces do not offer a control
+-- that would save a value their renderer ignores.
+local ALIGN_CYCLE_JUSTIFY = { "left", "center", "right", "justify" }
 -- Nerd Font / Symbols MDI glyphs for alignment. Same family as the
 -- battery / wifi / nightmode icons so the row reads coherently.
---   U+E961 format-align-left   → \xEE\xA5\xA1
---   U+E95F format-align-center → \xEE\xA5\x9F
---   U+E962 format-align-right  → \xEE\xA5\xA2
+--   U+E961 format-align-left    → \xEE\xA5\xA1
+--   U+E95F format-align-center  → \xEE\xA5\x9F
+--   U+E962 format-align-right   → \xEE\xA5\xA2
+--   U+E960 format-align-justify → \xEE\xA5\xA0
 local ALIGN_LABELS = {
-    left   = "\xEE\xA5\xA1",
-    center = "\xEE\xA5\x9F",
-    right  = "\xEE\xA5\xA2",
+    left    = "\xEE\xA5\xA1",
+    center  = "\xEE\xA5\x9F",
+    right   = "\xEE\xA5\xA2",
+    justify = "\xEE\xA5\xA0",
 }
 
--- showSizeNudge — bookends-style ±1 / ±5 nudge dialog for the font_size
--- field. Calls on_change(value) on each tap, on_close() when dismissed.
--- Pattern matches bookends's showNudgeDialog (main.lua:1909): a disabled
--- text_func button shows the live value, and dialog:reinit() rebuilds
--- the row so the value updates after every nudge — ButtonDialog has no
--- public setTitle, so the title stays static.
+-- showSizeNudge(current, default, on_change, on_close, opts) -- a size, as
+-- the slim slider page low on the screen that every other size setting opens
+-- (Settings:_nudgePage, STYLE.md): tap or drag the track, - and + step by
+-- step_small, the big steps either side, Cancel | Default | Done. It was a
+-- stock ButtonDialog of +/- buttons, the old style the maintainer still met
+-- here (the line editor's Size, the tags' font size, the bar height).
+-- on_change(value) on each change, so the caller previews it; on_close() on
+-- every way out, after the page has gone. Cancel, the X and Back put back the
+-- value it opened with (through on_change); Done or a tap outside keeps it.
+--   opts (optional): { min, max, step_small, step_big, unit, title }
 local function showSizeNudge(current, default, on_change, on_close, opts)
-    -- opts (optional): { min, max, step_small, step_big, unit, title }
-    -- Defaults match the original font-size nudge call site.
     opts = opts or {}
     local min        = opts.min or 8
     local max        = opts.max or 48
@@ -113,121 +134,54 @@ local function showSizeNudge(current, default, on_change, on_close, opts)
     local step_big   = opts.step_big or 5
     local unit       = opts.unit or " px"
     local title      = opts.title or _("Font size")
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local d
-    -- After reinit, dirty-mark the dialog so the e-ink panel refreshes
-    -- its rect on the next paint cycle. Without this, on_change's
-    -- region-scoped setDirty (which targets the hero strip only) leaves
-    -- the dialog's rect untouched and the displayed value stays frozen.
-    local function refresh_dialog()
-        if d then
-            Focus.reinitLocked(d)
-            UIManager:setDirty(d, "ui")
-        end
-    end
-    local function nudge(delta)
-        current = math.max(min, math.min(max, current + delta))
+    local original   = current
+    local dialog, closed
+    local function set(v)
+        v = math.max(min, math.min(max, v))
+        if v == current then return end
+        current = v
         on_change(current)
-        refresh_dialog()
+        if dialog and not closed then dialog:refresh() end
     end
-    d = ButtonDialog:new{
-        -- dismissable=false + movable.ges_events wipe below: matches
-        -- the lockdown applied to every nudge dialog in
-        -- bookshelf_settings.lua (see _pickCoverBadgeFontScale for
-        -- the rationale). Same reasoning: rapid taps near +/- shouldn't
-        -- fall through to the modal background and dismiss mid-edit,
-        -- and a long-press on a button shouldn't toggle the dialog to
-        -- 70% alpha via MovableContainer.
-        dismissable = false,
-        title = title,
-        buttons = {
-            {
-                { text = "-" .. tostring(step_big),   callback = function() nudge(-step_big)   end },
-                { text = "-" .. tostring(step_small), callback = function() nudge(-step_small) end },
-                { text_func = function() return tostring(current) .. unit end,
-                  enabled = false },
-                { text = "+" .. tostring(step_small), callback = function() nudge(step_small)  end },
-                { text = "+" .. tostring(step_big),   callback = function() nudge(step_big)    end },
-            },
-            {
-                { text = _("Default"), callback = function()
-                    current = default
-                    on_change(current)
-                    refresh_dialog()
-                end },
-                { text = _("Close"), is_enter_default = true,
-                  callback = function() UIManager:close(d); on_close() end },
-            },
+    local function show(v) return tostring(v) .. unit end
+    local function finish(revert, close)
+        if closed then return end
+        if revert then set(original) end
+        closed = true
+        if close then UIManager:close(dialog) end
+        on_close()
+    end
+    dialog = require("lib/bookshelf_page_dialog").show{
+        title = function() return title .. ": " .. show(current) end,
+        page = function()
+            return { blocks = {
+                { type = "slider", value = current, min = min, max = max,
+                  step = step_small, big = step_big, default = default,
+                  format = show, on_change = set, no_value = true },
+            } }
+        end,
+        -- Low on the screen, so the line it sizes stays in sight above it.
+        at_bottom = true,
+        on_tap_outside = function() finish(false, true) end,
+        footer = {
+            { text = _("Cancel"), callback = function() finish(true, true) end },
+            { text = _("Default"), enabled_func = function() return current ~= default end,
+              callback = function() set(default) end },
+            { text = _("Done"), primary = true, callback = function() finish(false, true) end },
         },
+        -- The X and Back: the page has closed itself already.
+        on_close = function() finish(true, false) end,
     }
-    if d.movable then d.movable.ges_events = {} end
-    UIManager:show(d)
+    return dialog
 end
 
--- showFontPicker — uses the bookends picker (richer UI: previews each
--- family in its own typeface, dedupes weight variants) when bookends is
--- loaded. Falls back to a plain FontList Menu when it isn't.
---
--- The bookends class is the return value of bookends/main.lua, which the
--- KOReader plugin loader stashes on PluginLoader.enabled_plugins (it uses
--- dofile, NOT require, so package.loaded["main"] is empty). We grab the
--- class by name and invoke showFontPicker as a static call with an empty
--- self table — the function only uses self.frame for tap-outside dismissal,
--- a transient field that doesn't need a real Bookends instance.
+-- showFontPicker -- bookshelf's own picker (lib/bookshelf_font_picker, ported
+-- from bookends'): one row per family, each in its own typeface. It used to
+-- borrow bookends' copy when that was installed and fall back to a Menu of
+-- raw file paths otherwise, so the picker a reader got depended on which
+-- other plugin they had (issue 450).
 local function showFontPicker(current_face, default_face, on_select)
-    -- Bookends's picker injects "@family:serif" / "@family:fantasy" /
-    -- "@family:cursive" sentinel rows that resolve via KOReader's CRengine
-    -- font_family settings — that resolution only happens inside the
-    -- Reader context, where bookshelf doesn't run. Filter those out at
-    -- the callback boundary with a friendly message instead of letting
-    -- the literal string flow through to Font:getFace and crash render.
-    local function safe_select(file)
-        if type(file) == "string" and file:match("^@family:") then
-            local InfoMessage = require("ui/widget/infomessage")
-            UIManager:show(InfoMessage:new{
-                text = _("Font-family fonts (serif, sans-serif, etc.) only resolve inside the Reader view. Pick a specific font file instead."),
-                timeout = 3,
-            })
-            return
-        end
-        on_select(file)
-    end
-    local ok_pl, PluginLoader = pcall(require, "pluginloader")
-    if ok_pl and PluginLoader and PluginLoader.enabled_plugins then
-        for _i, plugin in ipairs(PluginLoader.enabled_plugins) do
-            if plugin.name == "bookends" and type(plugin.showFontPicker) == "function" then
-                -- include_family = false suppresses the "@family:" sentinel
-                -- rows that bookends would otherwise prepend. Newer bookends
-                -- (feature/font-picker-opts → master) honours the option;
-                -- older bookends ignores extra args, in which case safe_select
-                -- catches any "@family:" tap with the toast fallback.
-                local ok = pcall(plugin.showFontPicker, {}, current_face,
-                    safe_select, default_face, { include_family = false })
-                if ok then return end
-                break -- bookends present but the call failed; fall through to fallback
-            end
-        end
-    end
-    -- Fallback: native KOReader FontList as a full-screen Menu. Modelled on
-    -- KOReader's filemanagershortcuts menu: covers_fullscreen + is_borderless,
-    -- shown without manual positioning so MenuItem tap ranges line up, and a
-    -- close_callback so selecting (or tapping the title-bar close) dismisses it
-    -- -- the generic Menu only closes via close_callback (onMenuSelect).
-    local Menu   = require("ui/widget/menu")
-    local items  = { { text = _("(Default)"), callback = function() safe_select(nil) end } }
-    for _i, file in ipairs(FontList:getFontList() or {}) do
-        items[#items + 1] = { text = file, callback = function() safe_select(file) end }
-    end
-    local menu
-    menu = Menu:new{
-        title             = _("Pick font"),
-        item_table        = items,
-        covers_fullscreen = true,
-        is_borderless     = true,
-        is_popout         = false,
-    }
-    menu.close_callback = function() UIManager:close(menu) end
-    UIManager:show(menu)
+    require("lib/bookshelf_font_picker").show(current_face, on_select, default_face)
 end
 
 -- Shows the bundled icons library picker. Dynamic %tokens stay available
@@ -256,6 +210,62 @@ local function hideParentMenu(touchmenu_instance)
         if touchmenu_instance.updateItems then
             touchmenu_instance:updateItems()
         end
+    end
+end
+
+-- ─── Stray taps while a picker is on top (issue #364) ──────────────────────
+--
+-- KOReader flags InputDialog is_always_active (inputdialog.lua:124) so that a
+-- tap which misses a key on its OWN virtual keyboard -- the keyboard is a
+-- separate window ABOVE the dialog -- still reaches the dialog and hides the
+-- board. UIManager's always-active walk (uimanager.lua:928-945) does not
+-- distinguish "my keyboard is above me" from "somebody else's modal is above
+-- me", so the dialog keeps receiving taps that belong to the Tokens / Icons
+-- picker stacked over it.
+--
+-- That is the whole bug. LibraryModal returns FALSE for a tap that lands
+-- inside its frame but hits no child (bookshelf_library_modal.lua:332) -- the
+-- padding around a row, the gap beside a chip, i.e. exactly an imprecise tap.
+-- The unconsumed tap walks down to us; InputDialog:onTap sees the keyboard is
+-- already hidden (the Tokens… / Icons… callbacks close it before opening the
+-- picker) and reads "outside my frame" as "close me", firing the button with
+-- id="close" -- our Cancel. The editor vanishes behind the picker, restoreMenu
+-- brings the KOReader top menu back (behind the picker, as reported), and
+-- every later pick still
+-- previews (addTextToInput fires edited_callback on the orphaned dialog) but
+-- can never be saved.
+--
+-- The invariant being violated is simply: a tap belongs to the topmost widget.
+-- Enforcing that here fixes every picker at once -- tokens, icons, the font
+-- menu, the size nudge, the colour palette, and whatever is added next --
+-- rather than requiring each one to hand the flag back on every close route.
+-- (bookshelf_chip_editor.lua:570 solves the same problem for its label dialog
+-- with KOReader's deny_keyboard_hiding, set before the picker and cleared in
+-- the selection callback; that needs the picker's cooperation and leaks the
+-- flag when the user dismisses the picker without picking.)
+--
+-- Consuming the tap rather than declining it is deliberate: the widget on top
+-- has already been offered it and passed, so a tap on nothing should do
+-- nothing, not fall through to whatever is painted behind the modal.
+local function guardStrayTaps(dialog)
+    if not (dialog and dialog.onTap) then return end
+    local inherited = dialog.onTap
+    dialog.onTap = function(self, arg, ges)
+        local stack = UIManager._window_stack
+        if stack then
+            for i = #stack, 1, -1 do
+                local w = stack[i] and stack[i].widget
+                -- Toasts sit above everything by contract and never own an
+                -- event (uimanager.lua:887-902), so look past them for the
+                -- widget that does.
+                if w and not w.toast then
+                    local kb = self._input_widget and self._input_widget.keyboard
+                    if w ~= self and w ~= kb then return true end
+                    break
+                end
+            end
+        end
+        return inherited(self, arg, ges)
     end
 end
 
@@ -303,6 +313,16 @@ end
 --                 makes Default a no-op rather than a field-wiper when a
 --                 caller has nothing meaningful to restore to.
 --   uppercase     show the Aa/AA case toggle (default true).
+--   size, font, alignment
+--                 show the Size nudge, the Font picker and the alignment cycle
+--                 (each default true). A surface that draws the line in a face
+--                 and size it does not own -- the cover label -- turns them
+--                 off rather than offering controls it would ignore.
+--   justify       add "justify" as a fourth state to the alignment cycle
+--                 (default false). Only surfaces whose renderer can honour it
+--                 pass this -- currently the hero description.
+--   token_filter  function(catalogue_entry) -> false to leave a token out of
+--                 the Tokens… picker. Optional; nil offers the whole catalogue.
 --   bar           show the %bar controls row (default false). Progress-shaped
 --                 regions only.
 --   bar_styles    function returning the cycle of bar style names. Required
@@ -392,7 +412,9 @@ function LineEditor.edit(spec)
                     if dialog then dialog:reinit() end
                 end,
             },
-            {
+        }
+        if spec.size ~= false then
+            style_row[#style_row + 1] = {
                 text_func = function() return _("Size") .. ": " .. (draft.font_size or "") end,
                 callback  = function()
                     if dialog then dialog:onCloseKeyboard() end
@@ -402,8 +424,10 @@ function LineEditor.edit(spec)
                         function(val) draft.font_size = val; applyLivePreview() end,
                         function() if dialog then dialog:reinit() end end)
                 end,
-            },
-            {
+            }
+        end
+        if spec.font ~= false then
+            style_row[#style_row + 1] = {
                 text_func = function() return draft.font_face and _("Font \xE2\x9C\x93") or _("Font\xE2\x80\xA6") end,
                 callback  = function()
                     if dialog then dialog:onCloseKeyboard() end
@@ -414,8 +438,8 @@ function LineEditor.edit(spec)
                             if dialog then dialog:reinit() end
                         end)
                 end,
-            },
-        }
+            }
+        end
         if spec.uppercase ~= false then
             style_row[#style_row + 1] = {
                 text_func = function() return draft.uppercase and "AA" or "Aa" end,
@@ -427,32 +451,35 @@ function LineEditor.edit(spec)
                 end,
             }
         end
-        style_row[#style_row + 1] = {
-            text_func = function() return ALIGN_LABELS[draft.alignment or "left"] or ALIGN_LABELS.left end,
-            -- Dead while the line carries %spacer or %bar, and saying so.
-            --
-            -- Either token makes the line exactly as wide as its box -- the
-            -- spacer pushes the two halves to the edges, the bar fills what is
-            -- left -- so there is no slack for an alignment to move anything
-            -- into. The setting was reported as "doesn't work", and it does
-            -- work; it was being tried on lines that had already given their
-            -- width away. Greying the control is the honest answer, and it
-            -- matches how the bar controls already behave when there is no
-            -- %bar to configure.
-            enabled_func = function() return not hasElasticToken(dialog) end,
-            -- Render with the Symbols Nerd Font face so the MDI alignment
-            -- codepoints resolve. Default button face would render them as
-            -- tofu (missing-glyph boxes). Size matches eyeballed alongside
-            -- the Latin text buttons in the same row.
-            font_face = "symbols",
-            font_size = 22,
-            callback  = function()
-                if dialog then dialog:onCloseKeyboard() end
-                draft.alignment = cycleNext(ALIGN_CYCLE, draft.alignment or "left")
-                applyLivePreview()
-                if dialog then dialog:reinit() end
-            end,
-        }
+        if spec.alignment ~= false then
+            local align_cycle = spec.justify and ALIGN_CYCLE_JUSTIFY or ALIGN_CYCLE
+            style_row[#style_row + 1] = {
+                text_func = function() return ALIGN_LABELS[draft.alignment or "left"] or ALIGN_LABELS.left end,
+                -- Dead while the line carries %spacer or %bar, and saying so.
+                --
+                -- Either token makes the line exactly as wide as its box -- the
+                -- spacer pushes the two halves to the edges, the bar fills what is
+                -- left -- so there is no slack for an alignment to move anything
+                -- into. The setting was reported as "doesn't work", and it does
+                -- work; it was being tried on lines that had already given their
+                -- width away. Greying the control is the honest answer, and it
+                -- matches how the bar controls already behave when there is no
+                -- %bar to configure.
+                enabled_func = function() return not hasElasticToken(dialog) end,
+                -- Render with the Symbols Nerd Font face so the MDI alignment
+                -- codepoints resolve. Default button face would render them as
+                -- tofu (missing-glyph boxes). Size matches eyeballed alongside
+                -- the Latin text buttons in the same row.
+                font_face = "symbols",
+                font_size = 22,
+                callback  = function()
+                    if dialog then dialog:onCloseKeyboard() end
+                    draft.alignment = cycleNext(align_cycle, draft.alignment or "left")
+                    applyLivePreview()
+                    if dialog then dialog:reinit() end
+                end,
+            }
+        end
 
         rows[#rows + 1] = style_row
 
@@ -466,7 +493,7 @@ function LineEditor.edit(spec)
                 {
                     text_func = function()
                         if not hasBarToken(dialog) then return _("Bar style") end
-                        return _("Bar: ") .. (draft.bar_style or "bordered")
+                        return _("Bar: ") .. barStyleLabel(draft.bar_style or "bordered")
                     end,
                     enabled_func = function() return hasBarToken(dialog) end,
                     callback = function()
@@ -526,7 +553,7 @@ function LineEditor.edit(spec)
                 callback = function()
                     if dialog then dialog:onCloseKeyboard() end
                     if spec.settings_module and spec.settings_module._pickToken then
-                        spec.settings_module:_pickToken(dialog)
+                        spec.settings_module:_pickToken(dialog, spec.token_filter)
                     end
                 end,
             },
@@ -573,6 +600,7 @@ function LineEditor.edit(spec)
         end,
         buttons = buildButtons(),
     }
+    guardStrayTaps(dialog)
     UIManager:show(dialog)
     return dialog
 end
@@ -582,8 +610,11 @@ end
 LineEditor.showFontPicker = showFontPicker
 LineEditor.showSizeNudge  = showSizeNudge
 LineEditor.hideParentMenu = hideParentMenu
+LineEditor.guardStrayTaps = guardStrayTaps
 LineEditor.cycleNext      = cycleNext
-LineEditor.ALIGN_LABELS   = ALIGN_LABELS
-LineEditor.ALIGN_CYCLE    = ALIGN_CYCLE
+LineEditor.barStyleLabel  = barStyleLabel
+LineEditor.ALIGN_LABELS        = ALIGN_LABELS
+LineEditor.ALIGN_CYCLE         = ALIGN_CYCLE
+LineEditor.ALIGN_CYCLE_JUSTIFY = ALIGN_CYCLE_JUSTIFY
 
 return LineEditor

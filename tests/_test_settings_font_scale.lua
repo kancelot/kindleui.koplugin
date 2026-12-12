@@ -64,7 +64,10 @@ end
 package.loaded["ui/widget/menu"]         = {}
 package.loaded["ui/widget/notification"] = {}
 package.loaded["ui/widget/spinwidget"]   = {}
-package.loaded["ffi/util"]               = { template = function(s) return s end }
+package.loaded["ffi/util"]               = { template = function(s, ...)
+    local a = { ... }
+    return (s:gsub("%%(%d)", function(i) return tostring(a[tonumber(i)]) end))
+end }
 package.loaded["lib/bookshelf_i18n"]     = {
     gettext = function(s) return s end,
     ngettext = function(s, p, n) return n == 1 and s or p end,
@@ -88,6 +91,9 @@ package.loaded["ui/uimanager"] = {
                                     refreshtype = refreshtype, region = region }
     end,
     setDirty = function(_, w, kind) ui_calls[#ui_calls + 1] = { op = "setDirty", w = w, kind = kind } end,
+    -- The nudge's preview waits for the taps to pause; here it runs at once.
+    scheduleIn = function(_, _t, f) f() end,
+    unschedule = function() end,
 }
 
 -- ButtonDialog: hand back the plain constructor table untouched. No
@@ -95,6 +101,15 @@ package.loaded["ui/uimanager"] = {
 -- guards both no-op exactly as they would for a dialog nobody ever dragged.
 package.loaded["ui/widget/buttondialog"] = {
     new = function(_, o) return o end,
+}
+-- The size nudges are a page now (Settings:_nudgePage over PageDialog):
+-- show() records the spec as the "dialog", the way ButtonDialog's stub does.
+package.loaded["lib/bookshelf_page_dialog"] = {
+    show = function(o)
+        o.refresh = function() end
+        package.loaded["ui/uimanager"]:show(o)
+        return o
+    end,
 }
 
 -- StartMenu / ReviewsModal: bespoke fakes wired up per-test below (the real
@@ -104,6 +119,13 @@ local StartMenuStub = { _live = nil }
 package.loaded["lib/bookshelf_start_menu"] = StartMenuStub
 local ReviewsModalStub = { _live = nil }
 package.loaded["lib/bookshelf_reviews_modal"] = ReviewsModalStub
+
+-- lib/bookshelf_space (required at load) needs a device to require; it reads
+-- screen only at call time.
+package.loaded["device"] = package.loaded["device"] or { screen = {
+    getWidth = function() return 600 end, getHeight = function() return 800 end,
+    scaleBySize = function(_, n) return n end,
+} }
 
 package.loaded["lib/bookshelf_settings"] = nil
 local Settings = dofile("lib/bookshelf_settings.lua")
@@ -136,6 +158,15 @@ local function makePlugin(opts)
     plugin.hideMenu = function(self, _touchmenu_instance)
         return function() self.restore_count = self.restore_count + 1 end
     end
+    -- The colour palette (colour and greyscale screens alike): the call is
+    -- recorded, its callbacks driven by the tests.
+    plugin.showColorPicker = function(self, title, current_hex, default_hex, on_apply, on_default,
+                                      on_revert, menu, null_label, white_hex, special_tile, hex_text, popts)
+        self.picker = { title = title, current = current_hex, apply = on_apply, default = on_default,
+                        revert = on_revert, opts = popts or {} }
+    end
+    -- The pair picker (a background and a text in one dialog): recorded the same way.
+    plugin.showColorPairPicker = function(self, spec) self.pair_picker = spec end
     plugin._openReaderStartMenu = function(self)
         self.reader_open_count = self.reader_open_count + 1
         StartMenuStub._live = makePreview()
@@ -147,7 +178,32 @@ end
 -- pickers lay out { {-10,-5,val,+5,+10}, {Cancel,Default,Apply} } (or the
 -- chip picker's {-10,-1,val,+1,+10}), but hunting by text rather than
 -- position keeps these tests honest about *what* they're calling.
+-- The size nudges are a page with a slider now: Cancel | Done in the
+-- footer ("Apply" is Done); a step of the old grid (+10, -5) is the slider
+-- moved by that much, Default the slider set to its default.
+local function pageBlocks(dialog)
+    return dialog.page and dialog.page().blocks
+end
+local function slider(dialog)
+    for _, b in ipairs(pageBlocks(dialog)) do
+        if b.type == "slider" then return b end
+    end
+end
 local function findButton(dialog, text)
+    if pageBlocks(dialog) then
+        if text == "Apply" then text = "Done" end
+        for _, f in ipairs(dialog.footer or {}) do
+            if f.text == text then return f end
+        end
+        if text == "Default" then
+            return { callback = function() local s = slider(dialog); s.on_change(s.default) end }
+        end
+        local n = text:match("^[%+%-]%d+$") and tonumber(text)
+        if n then
+            return { callback = function() local s = slider(dialog); s.on_change(s.value + n) end }
+        end
+        error("no button with text " .. tostring(text))
+    end
     for _, row in ipairs(dialog.buttons) do
         for _, b in ipairs(row) do
             if b.text == text then return b end
@@ -157,6 +213,10 @@ local function findButton(dialog, text)
 end
 
 local function nudgeLabel(dialog)
+    if pageBlocks(dialog) then
+        local s = slider(dialog)
+        return s.format(s.value)
+    end
     for _, row in ipairs(dialog.buttons) do
         for _, b in ipairs(row) do
             if b.enabled == false and b.text_func then return b.text_func() end
@@ -175,6 +235,7 @@ local PLAIN_PICKERS = {
     -- _pickListFontScale is NOT here any more: it steps in rows, not in
     -- percentage points, and has its own tests below.
     { fn = "_pickStackLabelFontScale",    key = "stack_label_font_scale",   min = 50, max = 300, steps = { -10, -5, 5, 10 } },
+    { fn = "_pickSpineFontScale",         key = "spine_font_scale",         min = 50, max = 200, steps = { -10, -5, 5, 10 } },
 }
 
 for _, spec in ipairs(PLAIN_PICKERS) do
@@ -471,8 +532,11 @@ package.loaded["ffi/blitbuffer"] = {
 }
 package.loaded["lib/bookshelf_cover_progress"] = {
     modeSuffix   = function() return "" end,     -- day mode: unsuffixed keys
+    editSuffix   = function() return "" end,     -- the menu edits the day slot
+    setEditSlot  = function() end,
     rawColors    = function() return {} end,     -- nothing preset
     favoriteIcon = function() return "heart" end, -- one row's label depends on it
+    badgeMode    = function() return "heart" end, -- and the Favorite color row
 }
 
 -- A bw with a live chip bar: records recolour() calls and reports a screen rect
@@ -492,7 +556,10 @@ local function makeBwWithChipBar()
     return bw
 end
 
-local function openChipColourDialog(row_label)
+-- The selected shelf's pair picker, as a dialog the old single-picker tests can
+-- drive: slot = "bg" | "fg" picks which of its two slots apply() writes.
+local function openChipColourDialog(slot)
+    local row_label = "Selected shelf colors"
     resetStore()
     ui_calls = {}
     local bw, tm = makeBwWithChipBar(), makeTouchMenu()
@@ -503,28 +570,26 @@ local function openChipColourDialog(row_label)
     end
     assert(row, "no colour row matching " .. row_label)
     row.callback(tm)
-    local dialog
-    for _, c in ipairs(ui_calls) do
-        if c.op == "show" and c.w and c.w.buttons then dialog = c.w end
-    end
-    assert(dialog, row_label .. ": no nudge dialog was shown")
+    local spec = Settings._plugin.pair_picker
+    assert(spec, row_label .. ": no colour picker was shown")
+    local dialog = { apply = spec.slots[slot].on_apply, opts = { anchor = spec.anchor } }
     return dialog, bw, row, tm
 end
 
-for _, row_label in ipairs({ "Selected chip fill", "Selected chip text" }) do
-    t.test(row_label .. ": nudging recolours the strip, never rebuilds the shelf",
+for _, row_label in ipairs({ "bg", "fg" }) do
+    t.test("Selected shelf colors, " .. row_label .. " slot: nudging recolours the strip, never rebuilds the shelf",
     function()
         local dialog, bw = openChipColourDialog(row_label)
-        findButton(dialog, "+10").callback()
+        dialog.apply("#808080")
         assert(bw._chip_bar.recolour_count > 0,
             "the strip must be rebuilt in place so the new colour is painted")
         eq(bw.rebuild_count, 0,
             "a colour change must NOT regrid the shelf -- that is the slowness")
     end)
 
-    t.test(row_label .. ": the refresh is scoped to the strip's rect", function()
+    t.test("Selected shelf colors, " .. row_label .. " slot: the refresh is scoped to the strip's rect", function()
         local dialog, _bw = openChipColourDialog(row_label)
-        findButton(dialog, "+10").callback()
+        dialog.apply("#808080")
         local scoped
         for _, c in ipairs(ui_calls) do
             if c.op == "setDirty" and type(c.kind) == "function" then
@@ -536,17 +601,17 @@ for _, row_label in ipairs({ "Selected chip fill", "Selected chip text" }) do
         eq(scoped.y, CHIP_RECT.y)
     end)
 
-    t.test(row_label .. ": the dialog opens below the strip, not over it", function()
+    t.test("Selected shelf colors, " .. row_label .. " slot: the dialog opens below the strip, not over it", function()
         local dialog = openChipColourDialog(row_label)
-        assert(type(dialog.anchor) == "function",
-            "dialog must anchor to the chip bar rather than centring")
-        local rect, prefers_pop_down = dialog.anchor()
+        assert(type(dialog.opts.anchor) == "function",
+            "the picker must anchor to the chip bar rather than centring")
+        local rect, prefers_pop_down = dialog.opts.anchor()
         eq(rect, { x = CHIP_RECT.x, y = CHIP_RECT.y, w = CHIP_RECT.w, h = CHIP_RECT.h })
         assert(prefers_pop_down == true,
             "must ask MovableContainer to open BELOW -- above the bar is the bar")
     end)
 
-    t.test(row_label .. ": long-press clear also stays off the shelf rebuild", function()
+    t.test("Selected shelf colors, " .. row_label .. " slot: long-press clear also stays off the shelf rebuild", function()
         local _dialog, bw, row, tm = openChipColourDialog(row_label)
         local before = bw._chip_bar.recolour_count
         row.hold_callback(tm)
@@ -578,16 +643,13 @@ t.test("a colour nudge with no live chip bar falls back to a shelf rebuild", fun
     Settings._bw, Settings._plugin = bw, makePlugin()
     local row
     for _, item in ipairs(Settings:_colorsSubItems()) do
-        if item.text_func and item.text_func():find("Selected chip fill", 1, true) then
+        if item.text_func and item.text_func():find("Selected shelf colors", 1, true) then
             row = item
         end
     end
     row.callback(makeTouchMenu())
-    local dialog
-    for _, c in ipairs(ui_calls) do
-        if c.op == "show" and c.w and c.w.buttons then dialog = c.w end
-    end
-    findButton(dialog, "+10").callback()
+    Settings._plugin.pair_picker.slots.bg.on_apply("#808080")
+    Settings._plugin.pair_picker.on_closed()
     assert(bw.rebuild_count > 0,
         "with nothing to recolour in place, the shelf rebuild is the fallback")
 end)
@@ -604,6 +666,8 @@ t.test("Reset to default colors clears every key a colour row can write", functi
 
     local written = {}
     for key in src:gmatch('pickColor%("([%w_]+)"') do written[key] = true end
+    -- The pair rows name their keys in the pair's slots.
+    for key in src:gmatch('raw_key = "([%w_]+)"') do written[key] = true end
     assert(next(written), "found no pickColor call sites -- has the helper moved?")
 
     local block = src:match("Reset to default colors.-local keys = {(.-)}")
@@ -627,9 +691,40 @@ t.test("Reset clears the night variant of every colour key too", function()
     -- Day and night colours are stored under separate keys (base and
     -- base .. "_night"), so a reset that only clears one leaves the other mode
     -- looking untouched.
+    -- Through the editing seam (TP.partClear: Custom theme's keys, or the edits
+    -- to the theme on screen), which clears both slots of each.
     local body = src:match("Reset to default colors.-markDirty%(%)")
-    assert(body and body:find('BookshelfSettings.delete(k .. "_night")', 1, true),
+    assert(body and body:find("partClear(keys)", 1, true), "reset does not go through the seam")
+    local tp = io.open("lib/bookshelf_theme_pack.lua"):read("*a")
+    local clear = tp:match("\nfunction M%.partClear%(keys%)\n(.-)\nend\n")
+    assert(clear and clear:find('save(k .. "_night", nil)', 1, true)
+        and clear:find('e.keys[k .. "_night"] = M.UNSET', 1, true),
         "reset must delete the _night variant alongside each base key")
+end)
+
+-- ── The Colors list's shape (maintainer, 2026-10-08, 2026-10-09) ─────────
+-- Reset was a third page of its own, so the page arrows jumped. Reset is the
+-- first row now, set apart; 20 rows, two pages of ten. Transparent shelf menu
+-- was a row (beside Panel shading, then in Colors, a third page again); it
+-- is now a choice in Shelf menu background's picker (2026-10-09). Panel color
+-- and Panel text made it 22, a third page, which the maintainer allowed
+-- (2026-10-24), with the same two rows beside the shading too. Rating stars
+-- (issue 594) makes 23. Each pair (panels, badges, folder labels, selected
+-- shelf) is one row now, so 19, two pages.
+t.test("Colors: Reset first and set apart, nineteen rows, the shelf menu rows together", function()
+    resetStore()
+    Settings._bw, Settings._plugin = makeBwWithChipBar(), makePlugin()
+    local items = Settings:_colorsSubItems()
+    local function label(it) return it.text or (it.text_func and it.text_func()) or "" end
+    assert(label(items[1]):find("Reset to default colors", 1, true), "Reset is not the first row")
+    eq(items[1].separator, true, "Reset is not set apart")
+    eq(#items, 19, "Colors has gained or lost a row")
+    for _i, it in ipairs(items) do
+        assert(not label(it):find("Transparent shelf menu", 1, true), "Transparent is a row again")
+    end
+    local n = #items
+    assert(label(items[n - 1]):find("Shelf menu background", 1, true)
+        and label(items[n]):find("Selected shelf colors", 1, true), "the shelf menu's colour rows are not together at the end")
 end)
 
 -- ── The Text size band ─────────────────────────────────────────────────────
@@ -654,17 +749,17 @@ t.test("Text size lists every scale key exactly once, on its own picker", functi
         seen[k] = true
     end
     -- The order is the menu's own banding (shelf, then hero, then menus), and
-    -- "Chip bar" / "List text" are adjacent on purpose: they are the same band
+    -- "Shelf menu" / "List text" are adjacent on purpose: they are the same band
     -- shape on two keys, and a user tuning one should see the other.
     eq(keys, {
-        "Cover labels", "Cover badges", "Stack & folder labels",
-        "Chip bar", "List text",
-        "\xEE\x9E\xBD  Hero card", "\xEE\xB1\xAF  Hero micro-modules",
+        "Cover captions", "Cover badges", "Stack & folder labels", "Spine text",
+        "Shelf menu", "List text",
+        "\xEE\x9E\xBD  Top panel", "\xEE\xB1\xAF  Modules",
         "Start menu", "Modal tabs",
     })
 end)
 
-t.test("the chip bar row and the list row row drive different keys", function()
+t.test("the shelf menu row and the list row row drive different keys", function()
     -- The separation, at the surface the user touches. Both rows read 100 by
     -- default; nudging one must move only its own label.
     resetStore()
@@ -675,14 +770,14 @@ t.test("the chip bar row and the list row row drive different keys", function()
         end
         error("no Text size row named " .. name)
     end
-    eq(rowNamed("Chip bar").text_func(),  "Chip bar: 100%")
+    eq(rowNamed("Shelf menu").text_func(),  "Shelf menu: 100%")
     eq(rowNamed("List text").text_func(), "List text: 100%")
     BookshelfSettings.save("list_font_scale", 150)
     eq(rowNamed("List text").text_func(), "List text: 150%")
-    eq(rowNamed("Chip bar").text_func(),  "Chip bar: 100%",
-        "the chip bar row moved with the list key")
+    eq(rowNamed("Shelf menu").text_func(),  "Shelf menu: 100%",
+        "the shelf menu row moved with the list key")
     BookshelfSettings.save("chip_font_scale", 80)
-    eq(rowNamed("Chip bar").text_func(),  "Chip bar: 80%")
+    eq(rowNamed("Shelf menu").text_func(),  "Shelf menu: 80%")
     eq(rowNamed("List text").text_func(), "List text: 150%",
         "the list row row moved with the chip key")
     resetStore()

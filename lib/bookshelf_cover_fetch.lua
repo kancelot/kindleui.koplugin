@@ -14,7 +14,7 @@ local logger      = require("logger")
 local CoverFetch = {}
 
 function CoverFetch.cacheDir()
-    return DataStorage:getSettingsDir() .. "/bookshelf_covers"
+    return require("lib/bookshelf_paths").cacheFile("covers")
 end
 
 -- Online downloads are TRANSIENT (a chosen cover is copied into the book's .sdr
@@ -86,7 +86,7 @@ end
 -- optional Accept header value.
 local function _requestString(url, accept)
     local ok_req, http, ltn12, socket, socketutil = pcall(function()
-        return require("socket/http"),
+        return require("socket.http"),
                require("ltn12"),
                require("socket"),
                require("socketutil")
@@ -101,7 +101,7 @@ local function _requestString(url, accept)
                 ["User-Agent"] = "KOReader-Bookshelf",
                 ["Accept"] = accept or "*/*",
             },
-            sink = ltn12.sink.table(chunks),
+            sink = require("lib/bookshelf_http").cappedSink(chunks),
             redirect = true,
         }))
         socketutil:reset_timeout()
@@ -157,9 +157,47 @@ function CoverFetch._base64decode(s)
     return table.concat(out)
 end
 
+-- _imageKind(head) -> "jpg" | "png" | "gif" | "webp" | "bmp" | "tiff" | nil
+-- What picture a body is, from its first bytes (12 are enough). The formats
+-- are the ones ImageSource lists (IMAGE_EXTS), which is what the shelf asks
+-- KOReader's decoder to open. Anything else is nil: for a server's 200 that is
+-- usually an HTML login or error page. Exposed for tests, like _base64decode.
+function CoverFetch._imageKind(head)
+    if type(head) ~= "string" then return nil end
+    if head:sub(1, 3) == "\255\216\255" then return "jpg" end
+    if head:sub(1, 8) == "\137PNG\r\n\26\n" then return "png" end
+    if head:sub(1, 4) == "GIF8" then return "gif" end
+    if head:sub(1, 4) == "RIFF" and head:sub(9, 12) == "WEBP" then return "webp" end
+    if head:sub(1, 2) == "BM" then return "bmp" end
+    if head:sub(1, 4) == "II*\0" or head:sub(1, 4) == "MM\0*" then return "tiff" end
+    return nil
+end
+
+-- _renameOver(tmp, dest) -> ok
+-- Move a finished download into place, renamed OVER whatever is there rather
+-- than removing that first. On POSIX the swap is one step, so a cover being
+-- replaced (an OPDS refresh fetching it again, issue 637) is the old picture
+-- or the new one and never a missing file, even to a shelf repainting while
+-- a forked worker writes it. Windows will not rename over a file, hence the
+-- remove and the second try, only when there is a file in the way: a rename
+-- that failed for another reason (a read-only card, say) fails again. The
+-- tmp file goes when neither works.
+local function _renameOver(tmp, dest)
+    if os.rename(tmp, dest) then return true end
+    local ok_a, mode = pcall(lfs.attributes, dest, "mode")
+    if ok_a and mode then
+        pcall(os.remove, dest)
+        if os.rename(tmp, dest) then return true end
+    end
+    pcall(os.remove, tmp)
+    return false
+end
+
 -- download(url, dest_path[, user, password]) -> path|nil, err
--- Fetch a binary resource to dest_path atomically (tmp then rename). Creates the
--- parent directory if needed. Overwrites any existing dest_path.
+-- Fetch an image to dest_path atomically (tmp then rename). Creates the
+-- parent directory if needed. Overwrites any existing dest_path, but only with
+-- a body that is a picture (_imageKind): any other 200 is "not an image" and
+-- leaves dest_path as it was. An inline data: uri is written as it decodes.
 --
 -- user/password are OPTIONAL HTTP basic-auth credentials, handed straight to
 -- http.request the way OpdsFeed.fetch does. Password-protected OPDS catalogues
@@ -168,11 +206,16 @@ end
 -- non-OPDS callers) leaves the request exactly as it was.
 --
 -- opts (OPTIONAL) = { block_timeout = n, total_timeout = n } overrides the
--- socketutil LARGE pair for this one request. The cover picker's download is a
+-- socketutil LARGE pair for this one request. opts.user_agent replaces the
+-- default User-Agent (author photos name the plugin's homepage, as Open
+-- Library and Wikimedia ask). The cover picker's download is a
 -- single, user-initiated, progress-backed fetch and keeps the generous default;
 -- the OPDS thumbnail fill is a serial batch on the main loop and asks for a
 -- much tighter budget so an unresponsive server cannot freeze the shelf.
-function CoverFetch.download(url, dest_path, user, password, opts)
+--
+-- redirect_depth is internal: redirects are followed here, one hop per call,
+-- so the credentials only go along to the same origin.
+function CoverFetch.download(url, dest_path, user, password, opts, redirect_depth)
     if type(url) ~= "string" or url == "" or type(dest_path) ~= "string" then
         return nil, "bad args"
     end
@@ -205,16 +248,12 @@ function CoverFetch.download(url, dest_path, user, password, opts)
         if not df then return nil, "cannot open temp file" end
         df:write(bytes)
         df:close()
-        pcall(os.remove, dest_path)
-        if not os.rename(dtmp, dest_path) then
-            pcall(os.remove, dtmp)
-            return nil, "rename failed"
-        end
+        if not _renameOver(dtmp, dest_path) then return nil, "rename failed" end
         return dest_path
     end
 
     local ok_req, http, ltn12, socket, socketutil = pcall(function()
-        return require("socket/http"),
+        return require("socket.http"),
                require("ltn12"),
                require("socket"),
                require("socketutil")
@@ -226,29 +265,84 @@ function CoverFetch.download(url, dest_path, user, password, opts)
     if not file then return nil, "cannot open temp file" end
     local block_t = (opts and opts.block_timeout) or socketutil.LARGE_BLOCK_TIMEOUT
     local total_t = (opts and opts.total_timeout) or socketutil.LARGE_TOTAL_TIMEOUT
+    local resp_headers
+    local Http = require("lib/bookshelf_http")
+    -- The body's first bytes, kept as they pass to the file, so what arrived
+    -- can be checked for a picture (_imageKind) without reading it back.
+    local head = ""
+    local file_sink = ltn12.sink.file(file)
+    local function sink(chunk, err)
+        if chunk and #head < 12 then head = head .. chunk:sub(1, 12 - #head) end
+        return file_sink(chunk, err)
+    end
     local ok_req2, code = pcall(function()
         socketutil:set_timeout(block_t, total_t)
-        local c = socket.skip(1, http.request({
+        local headers = { ["User-Agent"] = (opts and opts.user_agent) or "KOReader-Bookshelf" }
+        -- Set explicitly, because luasocket LOSES IT ON A REDIRECT: it builds
+        -- the header into a table adjustheaders creates, then rebuilds a 3xx
+        -- follow-up from the ORIGINAL request's headers, passing neither user
+        -- nor password. The second hop goes out unauthenticated and the
+        -- server answers 401. Same defect the feed fetch had, fixed there in
+        -- 12ba447; a cover url that redirects (a CDN, a signed-url handoff,
+        -- a trailing-slash tidy-up) hits it here. Confusing to debug from the
+        -- outside, because the shelf populates and only the pictures go
+        -- missing. And because luasocket would forward this header to ANY
+        -- host, redirects are followed below rather than by luasocket.
+        local a = Http.basicAuthHeader(auth_user, auth_pass)
+        if a then headers["Authorization"] = a end
+        local c, h = socket.skip(1, http.request({
             url = url, method = "GET",
-            headers = { ["User-Agent"] = "KOReader-Bookshelf" },
-            sink = ltn12.sink.file(file),
-            redirect = true,
+            headers = headers,
+            sink = sink,
+            redirect = false,
             user = auth_user,
             password = auth_pass,
         }))
+        resp_headers = h
         socketutil:reset_timeout()
         return c
     end)
     pcall(function() socketutil:reset_timeout() end)
+    -- The sink closes the file at the end of a body; a request that raised
+    -- part way through never got there.
+    pcall(function() file:close() end)
+    if ok_req2 and Http.isRedirect(code) then
+        -- The tmp file holds the redirect's own body, never the cover.
+        pcall(os.remove, tmp)
+        if (redirect_depth or 0) >= Http.MAX_REDIRECTS then
+            return nil, "too many redirects"
+        end
+        local target, keep = Http.redirectTarget(url,
+            type(resp_headers) == "table" and resp_headers.location)
+        if not target then return nil, "unsafe redirect" end
+        return CoverFetch.download(target, dest_path,
+            keep and auth_user or nil, keep and auth_pass or nil,
+            opts, (redirect_depth or 0) + 1)
+    end
     if not ok_req2 or code ~= 200 then
         pcall(os.remove, tmp)
+        -- 429 gets the same word the feed layer uses, because the caller has
+        -- to be able to ACT on it rather than just log it. A rate-limited
+        -- cover is the commonest refusal of all -- a page of twenty books is
+        -- twenty requests -- and when it came back as an opaque "download
+        -- failed" string the pool could only narrow and carry on, spending
+        -- the window the server had just asked us to stop spending
+        -- (issue 434: measured, a capped server saw 7 refused cover requests
+        -- in a row and no back-off was recorded at all, because none of them
+        -- went through the feed fetch that knows about 429s).
+        if code == 429 then return nil, "ratelimited" end
         return nil, "download failed (" .. tostring(code) .. ")"
     end
-    pcall(os.remove, dest_path)
-    if not os.rename(tmp, dest_path) then
+    -- A 200 is not always a picture: a catalog behind a login can answer a
+    -- cover url with its sign-in page, and a proxy or a server in trouble
+    -- with an HTML error page. Renamed over dest, that would replace a good
+    -- cover with one that never draws (issue 637 fetches cached covers again
+    -- on a refresh). Every caller wants an image, so the check is here.
+    if not CoverFetch._imageKind(head) then
         pcall(os.remove, tmp)
-        return nil, "rename failed"
+        return nil, "not an image"
     end
+    if not _renameOver(tmp, dest_path) then return nil, "rename failed" end
     return dest_path
 end
 

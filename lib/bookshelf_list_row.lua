@@ -22,8 +22,13 @@ local VerticalSpan    = require("ui/widget/verticalspan")
 local LineWidget      = require("ui/widget/linewidget")
 local LeftContainer   = require("ui/widget/container/leftcontainer")
 local RightContainer  = require("ui/widget/container/rightcontainer")
-local TextWidget      = require("ui/widget/textwidget")
+local TopContainer    = require("ui/widget/container/topcontainer")
+local TextWidget      = require("lib/bookshelf_colour_text")
 local TextBoxWidget   = require("ui/widget/textboxwidget")
+-- Rating stars in a row take the colour the reader gave them (issue 594).
+local StarRuns        = require("lib/bookshelf_star_runs")
+local RunTextBox      = require("lib/bookshelf_run_text_box")
+local TransparentTextBox = require("lib/bookshelf_transparent_text")
 local RenderText      = require("ui/rendertext")
 local Widget          = require("ui/widget/widget")
 local GestureRange    = require("ui/gesturerange")
@@ -39,9 +44,13 @@ local Lines           = require("lib/bookshelf_list_lines")
 local ListGroup       = require("lib/bookshelf_list_group")
 local CoverProgress   = require("lib/bookshelf_cover_progress")
 local Tokens          = require("lib/bookshelf_tokens")
+-- Safe at module scope: bookshelf_text_fit defers its own heavy requires
+-- (RenderText, the font kit) into its functions, so loading it pulls nothing.
+local TextFit         = require("lib/bookshelf_text_fit")
 local TextSegments    = require("lib/bookshelf_text_segments")
 local InlineStyle     = require("lib/bookshelf_inline_style")
 local ListGeom        = require("lib/bookshelf_list_geom")
+local Space           = require("lib/bookshelf_space")
 local BookshelfSettings = require("lib/bookshelf_settings_store")
 local BandMetrics     = require("lib/bookshelf_band_metrics")
 local Repo            = require("lib/bookshelf_book_repository")
@@ -123,8 +132,14 @@ end
 -- with any other tokens they'd never support?)". %bar turns out to be the only
 -- one that needed naming: the rest are text, and text that resolves to nothing
 -- is already what packRow drops a line for.
+-- Shared with the top panel as Sources.noPosition: an online book (OPDS, or
+-- a source's book not on the device) keeps the bar only when it carries
+-- progress above 0.
 local function isRemote(record)
-    return type(record) == "table" and record.is_remote == true
+    if type(record) ~= "table" then return false end
+    local Sources = package.loaded["lib/bookshelf_sources"]
+    if Sources and Sources.noPosition then return Sources.noPosition(record) end
+    return record.is_remote == true
 end
 
 -- ── The row's type and height: the chip bar's shape, on its OWN key ────────
@@ -142,7 +157,7 @@ end
 -- a band that cannot hold it.
 --
 -- NOT the same WEIGHT as a chip, and that is a ruling rather than an
--- oversight. Chip labels are bold -- _buildLabelContent asks for
+-- oversight. Shelf labels are bold -- _buildLabelContent asks for
 -- `{ bold = <segment is text> }` (bookshelf_chip_bar.lua:114 and :148), so
 -- every non-icon run of a chip label renders bold, and the breadcrumb pills
 -- say so outright at :966. Rows are not. Measured on a Paperwhite 5 capture
@@ -358,11 +373,12 @@ function ListRow.lineStyles(lines, scale_pct)
         local face, bold = ListRow.lineFace(line, scale_pct)
         local height = ListRow.lineHeight(face, bold)
         local faces
+        local base, styles
         -- Runs exist on a single line only: a {xN} line is one TextBoxWidget
         -- and one face by construction, and its tags are stripped instead.
         if type(line) == "table" then
-            local styles = InlineStyle.styles(line.template,
-                                              ListRow.baseStyle(line))
+            base   = ListRow.baseStyle(line)
+            styles = InlineStyle.styles(line.template, base)
             if #styles > 1 then
                 faces = {}
                 for _j, style in ipairs(styles) do
@@ -373,20 +389,50 @@ function ListRow.lineStyles(lines, scale_pct)
                 end
             end
         end
-        -- The face a WRAPPED line renders in. A TextBoxWidget lays a
-        -- paragraph out in exactly one face, so inline runs cannot survive the
-        -- trip and a [font=] tag anywhere in the template takes the whole box
-        -- -- which is what templateFont has always meant. Resolved here so the
-        -- renderer does not have to work it out per row.
+        -- The face a WRAPPED line renders in. A TextBoxWidget lays a paragraph
+        -- out in exactly one face, so inline runs cannot survive the trip: the
+        -- box gets ONE style resolved from the tags, and a [font=] anywhere in
+        -- the template takes the whole of it -- which is what templateFont has
+        -- always meant. Resolved here so the renderer does not have to work it
+        -- out per row.
+        --
+        -- [b] and [i] go the same way now. They used to be dropped instead, so
+        -- a title that was bold at one width stopped being bold at the width
+        -- where it wrapped, while a [font=] in the same position survived
+        -- (issue 379). Taken off the PARSED runs rather than by a second
+        -- pattern over the template, so there is one dialect of the tag
+        -- language and an unclosed or nested tag means here what it means to
+        -- the single-line path.
+        --
+        -- Which [b] and [i]: the ones in force where the line STARTS
+        -- (InlineStyle.leadStyle). Taking any run's made "[b]%title[/b]
+        -- [i]%authors[/i]" wrap bold italic, and a description followed by a
+        -- bold percentage wrap bold (issue 510).
+        --
+        -- Only a tag that adds something the line's own controls did not
+        -- counts: with no tags at all the box must keep the face lineFace
+        -- resolved, not a re-resolution of the same request through a
+        -- different door.
+        --
+        -- [size=] is deliberately NOT taken. The line's height is budgeted
+        -- from the tallest run on every row of the page, so letting one book's
+        -- tag resize the paragraph would move text out of the space reserved
+        -- for it.
         local box_face, box_bold = face, bold
         local tpl_font = ListRow.templateFont(type(line) == "table"
                                               and line.template)
-        if tpl_font then
+        local tag_bold, tag_italic = false, false
+        local lead = base and InlineStyle.leadStyle(line.template, base)
+        if lead then
+            tag_bold   = lead.bold   == true and not base.bold
+            tag_italic = lead.italic == true and not base.italic
+        end
+        if tpl_font or tag_bold or tag_italic then
             box_face, box_bold = ListRow.runFace(line, {
                 font   = tpl_font,
                 size   = (type(line) == "table" and line.font_size) or nil,
-                bold   = (type(line) == "table" and line.bold) == true,
-                italic = (type(line) == "table" and line.italic) == true,
+                bold   = tag_bold or ((type(line) == "table" and line.bold) == true),
+                italic = tag_italic or ((type(line) == "table" and line.italic) == true),
             }, scale_pct)
         end
         out[i] = { face = face, bold = bold, faces = faces, height = height,
@@ -458,8 +504,39 @@ end
 -- knowing the mode exists -- which is exactly what the shelf does (the page
 -- background in bookshelf_widget.lua's _rebuild is an unconditional
 -- COLOR_WHITE, and the cells below take TextWidget's default black).
+-- ...and that reasoning holds for the DEVICE's night mode and nowhere else.
+-- The shelf now has a theme of its own that the frame knows nothing about, so
+-- a row painting unconditional white paper and black ink came out as white on
+-- white the moment the shelf went dark without the device following
+-- (maintainer: the list content went invisible). setTheme is called by the
+-- shelf on every rebuild; the defaults below are what a plain light shelf
+-- gets and what every existing caller saw.
 ListRow.ROW_BG = Blitbuffer.COLOR_WHITE
 ListRow.ROW_FG = Blitbuffer.COLOR_BLACK
+
+-- Is the shelf painting a ground behind us (a wallpaper, or a background
+-- colour) with its chrome scrim over it? Then the row paints NO paper of its
+-- own: that scrim panel is the surface the listing sits on, and a plate per
+-- row covered it, leaving the picture showing only in the gutters between
+-- rows (maintainer, on device: "listing rows already sit on the scrim panel,
+-- they don't need an extra background panel for each row").
+--
+-- ROW_BG is deliberately left alone. It stays the NOTIONAL paper -- the
+-- muted-ink blend below works out its greys from it, and the focus ring is
+-- drawn in it -- and this flag only decides whether it is ever filled in.
+-- Module-level and read at BUILD time, like the spine renderer's own flag, so
+-- the shelf has to set it before it builds anything.
+ListRow.OVER_GROUND = false
+function ListRow.setOverGround(on)
+    ListRow.OVER_GROUND = on and true or false
+end
+
+-- setTheme(bg, fg): the paper and ink a row paints, from the shelf's palette.
+-- Either may be nil to keep the default.
+function ListRow.setTheme(bg, fg)
+    if type(bg) ~= "nil" then ListRow.ROW_BG = bg end
+    if type(fg) ~= "nil" then ListRow.ROW_FG = fg end
+end
 
 -- How far the inter-row rule travels from paper towards ink.
 --
@@ -541,14 +618,19 @@ local function dividerColor()
 end
 ListRow.dividerColor = dividerColor
 
--- How far the text of every line BELOW THE FIRST travels from paper towards
--- ink: the muted half of "smaller and secondary".
+-- How far a muted element travels from paper towards ink.
 --
--- Which lines are muted is a rule, not a per-line setting, and deliberately:
--- the first line is the item's subject and everything under it is a note about
--- that subject, whatever the user has put there. A per-line colour would be a
--- sixth field on a shape that is already the hero's, and the hero has no such
--- field either.
+-- THE LIST'S TEXT NO LONGER USES THIS. Every line takes the row's ink, first
+-- or not: "listing text colour should all use ink colour, currently everything
+-- except the first line is faded" (maintainer). Once the ink is the reader's
+-- to choose, an ink that only the first line obeys is a suggestion rather than
+-- a setting, and the size difference already separates the item's subject from
+-- the notes under it.
+--
+-- What still uses it: the off-state tick, which is an affordance rather than
+-- text, and the divider, which is derived through the same interpolation and
+-- checked against this value so a rule can never end up darker than the type
+-- it separates.
 --
 -- Two thirds, which on this surface's endpoints paints byte 85 -- exactly
 -- Blitbuffer.COLOR_GRAY_5, which is this plugin's declared MUTED role
@@ -615,6 +697,45 @@ local TICK_FILL = 0.75
 -- unchanged and the checkbox reads on it exactly as it does on paper. (An
 -- inverted row was the other candidate and would have needed one, along with a
 -- recoloured copy of every line.)
+-- topCell(child, width, height) -> a cell of that size holding `child` at its
+-- TOP.
+--
+-- The cell reserves the whole content box it is given; the thing inside it sits
+-- at the top of that box.
+--
+-- The two are the same height in every ordinary row, so none of this is
+-- normally visible. ListGeom.thumbSize sizes the thumbnail from the ROW height,
+-- then caps its WIDTH against ListGeom.artBudget and re-derives the height from
+-- the capped width -- so the moment that cap bites the cover keeps its aspect
+-- and comes out SHORTER than the row it spans. A listing configured for one or
+-- two rows a page, whose description runs to twenty lines, is deep into that:
+-- the cover is a fraction of the row's height.
+--
+-- Centred there, which is what this was, the picture floated in the middle of
+-- the row with a hand's width of blank paper above it, level with nothing,
+-- while the title it belongs to sat at the top. Top-aligned it starts where the
+-- first line starts, which is the only edge in the row it has anything to line
+-- up with.
+--
+-- align = "top" rather than a bare TopContainer, which would paint at the
+-- slot's left edge: the horizontal centring is what CenterContainer was doing
+-- here, and it is what should happen if a picture ever measures narrower than
+-- the slot it was given.
+--
+-- THREE CALLERS, all of them the same problem: a book's thumbnail, a group's
+-- fanned deck of member covers (or the tile that stands in for it), and the
+-- disclosure arrow that has to stay lined up with that deck. The deck did not
+-- even have a container -- it was appended straight into the row's
+-- HorizontalGroup, whose align = "center" centres every child vertically -- so
+-- the same symptom had two entirely different causes.
+function ListRow.topCell(child, width, height)
+    return TopContainer:new{
+        dimen = Geom:new{ w = width, h = height },
+        align = "top",
+        child,
+    }
+end
+
 function ListRow.tickCell(width, height, on)
     local glyph = CoverProgress.buildGlyphWidget(
         on and ListRow.TICK_ON or ListRow.TICK_OFF,
@@ -630,7 +751,7 @@ local ROW_GAP = Screen:scaleBySize(ListGeom.ROW_GAP_DP)
 local BORDER  = Screen:scaleBySize(ListGeom.ROW_RING_DP)
 -- The declared padding PLUS whatever OUTER gave up, so moving the box outward
 -- costs the row no height and re-baselines nothing.
-local INNER   = Screen:scaleBySize(ListGeom.ROW_INNER_PAD_DP)
+local INNER   = Space.px(ListGeom.ROW_INNER_PAD_DP)
               + Screen:scaleBySize(ListGeom.ROW_RING_DP)
 -- ZERO. The selection box reaches the row's own edge, which is as far out as
 -- it can go and lands it where the hairline rule between rows sits.
@@ -664,7 +785,7 @@ ListRow.RING  = RING
 -- invented: "the same style/thickness we use for cover images". A row and a
 -- thumbnail rounded to different radii on the same screen read as two
 -- different design languages.
-local RADIUS  = SpineWidget.CARD_RADIUS or Screen:scaleBySize(4)
+local RADIUS  = SpineWidget.CARD_RADIUS or Space.px(4)
 
 -- The leading between the two lines of ONE item, from the same declaration the
 -- height budget reads (ListGeom.INTRA_LEAD_DP). Exported for the same reason
@@ -869,8 +990,8 @@ end
 -- about. ListRow.new falls back to computing it itself when no layout is
 -- passed, so a one-off row (a test, a future single-row surface) still works.
 function ListRow.pageLayout(opts)
-    local gap   = opts.gap or Size.padding.default
-    local pad   = Size.padding.small
+    local gap   = opts.gap or Space.padding.default
+    local pad   = Space.padding.small
     local model = opts.lines or Lines.layout()
 
     -- Reserve the selection ring's footprint on every side, always -- not
@@ -992,9 +1113,8 @@ function ListRow.pageLayout(opts)
         line_pad = 0
     end
 
-    -- Everything the renderer needs per line, resolved once for the page. The
-    -- first line takes the row's own ink and every line under it the muted
-    -- grey -- see SECONDARY_INK for why that is a rule and not a setting.
+    -- Everything the renderer needs per line, resolved once for the page.
+    -- EVERY line takes the row's own ink, first or not.
     local lines = {}
     for i, s in ipairs(styles) do
         local def = model.lines[i]
@@ -1017,7 +1137,14 @@ function ListRow.pageLayout(opts)
             box_bold  = s.box_bold,
             uppercase = def.uppercase == true,
             alignment = def.alignment or "left",
-            fgcolor   = (i == 1) and ListRow.ROW_FG or secondaryColor(),
+            -- Lines below the first used to paint the muted grey (see
+            -- SECONDARY_INK). That stopped being right when the ink became
+            -- the reader's to choose: an ink only the first line obeys is a
+            -- suggestion, not a setting. Size still separates the subject
+            -- from the notes under it, which was always the other half of
+            -- the treatment and the half that survives a device ignoring
+            -- fgcolor.
+            fgcolor   = ListRow.ROW_FG,
             padding   = line_pad,
             -- ONE rendered line of this line, which is what ListGeom.fillRow
             -- allocates in and what a line that does not wrap occupies.
@@ -1051,9 +1178,9 @@ end
 --
 -- ListRow.bar(line, width) -> a paintable bar for this line's %bar.
 --
--- The same backend the hero uses (lib/bookshelf_hero_bar.lua: bookends's
--- painter when it is installed, KOReader's ProgressWidget when it is not), the
--- same two colour settings, and the same height rule -- a percentage of the
+-- The same painter the hero uses (lib/bookshelf_hero_bar.lua: bookshelf's
+-- copy of bookends' painter, so every style draws with or without bookends),
+-- the same two colour settings, and the same height rule -- a percentage of the
 -- face's NOMINAL point size rather than of its rendered line height, because
 -- the rendered height includes leading and descender and a bar measured
 -- against it comes out about twice as tall as the glyphs beside it.
@@ -1063,22 +1190,15 @@ end
 -- a round trip without the model naming them, and the shared line editor
 -- surfaces them on the same button row.
 local function resolvedBarColors(style)
-    -- Pacman has a fixed identity baked into bookends's painter (yellow body,
+    -- Pacman has a fixed identity baked into the painter (yellow body,
     -- peach pellets) and ignores overrides, so the plumbing is skipped rather
     -- than passed and discarded.
     if style == "pacman" then return nil end
-    local custom_fill  = BookshelfSettings.read("progress_fill")
-    local custom_track = BookshelfSettings.read("progress_track")
-    -- Only pass colours the user actually picked: each bookends style has its
-    -- own defaults, and handing over this plugin's dark-grey-on-white would
-    -- wash them out for everyone who never opened the colours menu.
-    if not (custom_fill or custom_track) then return nil end
-    local Color    = require("lib/bookshelf_color")
-    local is_color = Screen:isColorEnabled()
-    return {
-        fill = custom_fill  and Color.parseColorValue(custom_fill,  is_color) or nil,
-        bg   = custom_track and Color.parseColorValue(custom_track, is_color) or nil,
-    }
+    -- Only the colours the user actually picked, for the current mode (see
+    -- CoverProgress.pickedBarColors): each bookends style has its own
+    -- defaults, and handing over this plugin's dark-grey-on-white would wash
+    -- them out for everyone who never opened the colours menu.
+    return require("lib/bookshelf_cover_progress").pickedBarColors()
 end
 
 function ListRow.bar(line, width, pct, band_h)
@@ -1117,6 +1237,19 @@ end
 -- costs a truncation where a wrap was possible, or one box built for a line
 -- that turned out to fit. Neither is visible; measuring each run separately to
 -- avoid it would cost more than it saves.
+-- ListRow.textWidth(line, flat, max_w) -> rendered width, clamped to max_w.
+--
+-- The same probe fitsOneLine uses, asked for the number instead of the verdict.
+-- Clamping is fine for every caller: a side wider than the line it is measured
+-- against has already lost whatever comparison asked.
+function ListRow.textWidth(line, flat, max_w)
+    if flat == "" then return 0 end
+    local ok, size = pcall(RenderText.sizeUtf8Text, RenderText, 0, max_w,
+                           line.face, flat, true, line.bold)
+    if not ok or type(size) ~= "table" then return 0 end
+    return size.x or 0
+end
+
 function ListRow.fitsOneLine(line, flat, width)
     if flat == "" then return true end
     local ok, size = pcall(RenderText.sizeUtf8Text, RenderText, 0, width,
@@ -1273,7 +1406,72 @@ local function canEllipsis(face, inner_w)
     return inner_w > ell
 end
 
+-- The first line's text, evened out across the lines it will wrap to.
+--
+-- Greedy wrapping leaves a widow -- "The Blue Castle: a / novel", "The
+-- Invisible Life of Addie / LaRue" -- which the hero has balanced since it
+-- gained a wrapping title. A list row's first line is the same thing at a
+-- smaller size, where a lone trailing word is more noticeable, not less.
+--
+-- FIRST LINE ONLY, and deliberately: balanceLines gives up above three lines
+-- because the search space explodes, so on a wrapped description it is a
+-- no-op that still costs a per-word measurement pass on every row of the page.
+--
+-- Measured in the BOX's face, not the line's. They differ when a [font=] tag
+-- took the whole box, and balancing in the wrong face puts the breaks in the
+-- wrong places. lineText has already applied the line's uppercase by here, so
+-- the string measured is the string that renders -- which is the ordering
+-- balanceLines' own render verify depends on.
+local function balancedFirstLine(i, line, flat, box_w)
+    if i ~= 1 then return flat end
+    local ok, out = pcall(TextFit.balanceForBox, flat,
+        line.box_face or line.face, box_w,
+        (line.box_bold ~= nil) and line.box_bold or line.bold)
+    return (ok and type(out) == "string" and out ~= "") and out or flat
+end
+
 local function wrapBox(line, flat, inner_w, height)
+    -- Over a ground this cannot be a TextBoxWidget at all. It fills its own
+    -- background whatever the card does (textboxwidget.lua:50), so every
+    -- wrapping paragraph would punch the row's plate back through the scrim a
+    -- line at a time. TransparentTextBox composites the same glyphs as an
+    -- alpha mask in a single ink instead -- the hero column's solution, see
+    -- lib/bookshelf_transparent_text.lua. Only paragraphs need it: the
+    -- single-line TextWidget paints glyphs and no paper.
+    -- A star row in a wrapping line takes the star colour where it lands.
+    -- RunTextBox composites like TransparentTextBox, so it serves any ground.
+    -- ListRow._star_record: the row being built (packRow and textLine set it).
+    local runs = StarRuns.inText(ListRow._star_record, flat)
+    if runs then
+        return RunTextBox:new{
+            text      = flat,
+            runs      = runs,
+            face      = line.box_face or line.face,
+            bold      = (line.box_bold ~= nil) and line.box_bold or line.bold,
+            fgcolor   = line.fgcolor or ListRow.ROW_FG,
+            width     = inner_w,
+            height    = height,
+            height_overflow_show_ellipsis = canEllipsis(line.face, inner_w),
+            alignment = line.alignment or "left",
+        }
+    end
+    if ListRow.OVER_GROUND then
+        return TransparentTextBox:new{
+            text      = flat,
+            face      = line.box_face or line.face,
+            bold      = (line.box_bold ~= nil) and line.box_bold or line.bold,
+            -- fgcolor, not ink: TransparentTextBox takes its ink FROM fgcolor
+            -- at init and overwrites the field, so passing `ink` hands it
+            -- nothing and it falls back to black. That shipped for one build
+            -- and put black descriptions on the dark shelf (maintainer: "the
+            -- listing ink is still black in places on a dark background").
+            fgcolor   = line.fgcolor or ListRow.ROW_FG,
+            width     = inner_w,
+            height    = height,
+            height_overflow_show_ellipsis = canEllipsis(line.face, inner_w),
+            alignment = line.alignment or "left",
+        }
+    end
     return TextBoxWidget:new{
         text      = flat,
         -- box_face, not face: a paragraph is one face, so a [font=] tag that
@@ -1311,13 +1509,56 @@ end
 -- below, which is how a wrapping description knocked the progress bar out
 -- of a four-row page while the five-row page (one-line blurbs, no wrap
 -- path) looked fine.
+-- How many rendered lines the box actually laid out, in ITS pitch. The
+-- companion to boxHeight, and the honest answer to "did this wrap?" - `unit`
+-- cannot answer it, being a TextWidget probe that carries padding the box does
+-- not use.
+local function boxLines(box)
+    local total = #(box.vertical_string_list or {})
+    local shown = box.lines_per_page or total
+    return math.max(1, math.min(total, shown))
+end
+
+--
+-- PLUS line_glyph_extra_height: when a face's glyphs are taller than its line
+-- pitch (a bold title, typically) TextBoxWidget makes its bitmap that much
+-- taller than its lines (textboxwidget.lua _renderText), and getSize reports
+-- the bitmap. Billing lines alone budgeted a wrapped shelf name 70px for a
+-- 72px box; the cell outgrew its slot, centring lifted it a pixel, and its
+-- white fill painted over the rule above (issue 510).
 local function boxHeight(box)
     local total = #(box.vertical_string_list or {})
     local shown = box.lines_per_page or total
     return math.max(1, math.min(total, shown)) * (box.line_height_px or 1)
+        + (box.line_glyph_extra_height or 0)
+end
+
+-- fitBox(line, flat, w, offer) -> a wrapped box no taller than `offer` (as far
+-- as one line allows). wrapBox's height is the LINES' height, and the glyph
+-- overhang above comes on top, so a box granted the whole offer can come out
+-- taller than it. Rebuilt with the overhang taken off first; then, as before,
+-- rebuilt to its own lines if it came in short. Returns the box and what it
+-- really occupies, which is what its getSize reports.
+local function fitBox(line, flat, w, offer)
+    local box = wrapBox(line, flat, w, offer)
+    local extra = box.line_glyph_extra_height or 0
+    if extra > 0 and boxHeight(box) > offer then
+        box:free()
+        box = wrapBox(line, flat, w, math.max(1, offer - extra))
+    end
+    -- Short: its bitmap (height plus overhang) is taller than its lines. Tested
+    -- on the bitmap, not `used < offer`, which misses lines that fill the
+    -- offer exactly while the overhang still hangs below it.
+    local used = boxHeight(box)
+    if (box.height or 0) + extra > used then
+        box:free()
+        box = wrapBox(line, flat, w, math.max(1, used - extra))
+    end
+    return box, used
 end
 
 function ListRow.packRow(record, L, group_templates, text_w)
+    ListRow._star_record = record
     local lines = L.lines or {}
     local n     = #lines
     if n < 2 then return nil end
@@ -1338,10 +1579,21 @@ function ListRow.packRow(record, L, group_templates, text_w)
     -- ListGeom.textBands owns the split it refines: a renderer with its own
     -- opinion about how a row's height is divided is how the budget and the
     -- render drift apart. What lives here is the LAYOUT it calls back for.
-    local boxes = {}
+    local boxes, tails = {}, {}
+    -- Which lines will render nothing, so the reservation below does not hold
+    -- space open for them. The SAME test measure applies as its first act, and
+    -- it is pure text -- no widget is built to answer it, which is the whole
+    -- reason fillRow asks the caller rather than probing measure.
+    local function lineEmpty(i)
+        local t = texts[i]
+        if findElastic(t) ~= nil then return false end
+        return ListRow.plain(t):match("^%s*$") ~= nil
+    end
+
     local share = ListGeom.fillRow{
         n      = n,
         unit   = unit,
+        empty  = lineEmpty,
         lead   = L.band_lead or 0,
         height = math.max(0, (L.content_h or 0)
                              - (L.band_top or 0) - (L.band_bottom or 0)),
@@ -1355,10 +1607,58 @@ function ListRow.packRow(record, L, group_templates, text_w)
             if not elastic and ListRow.plain(text):match("^%s*$") then
                 return 0
             end
-            -- A line with %spacer or %bar is a single line BY NATURE: the
-            -- token is a request for left and right halves, which is a
-            -- one-line idea. It truncates rather than wrapping.
-            if elastic then return math.min(unit[i], offer) end
+            -- %bar is a single line BY NATURE: a graphic with text either
+            -- side, so there is nothing to wrap. %spacer is different -- it is
+            -- only a gap, and the DEFAULT template puts one between the title
+            -- and the rating, so the old blanket rule truncated titles over a
+            -- row of empty space. The left side now wraps into whatever the
+            -- right-hand tail leaves; see ListGeom.elasticWrapPlan for the two
+            -- guards that send it back to one line.
+            if elastic then
+                local kind, e_start, e_stop = findElastic(text)
+                local before, after
+                if kind == "spacer" then
+                    before = stripElastic(text:sub(1, e_start - 1)):gsub("^%s+", "")
+                    after  = stripElastic(text:sub(e_stop + 1)):gsub("%s+$", "")
+                end
+                if kind ~= "spacer" or before == "" then
+                    return math.min(unit[i], offer)
+                end
+                -- The gap is the truncating path's, so a wrapped line and a
+                -- truncated one hold their tail at the same distance.
+                local gap    = (after ~= "") and Space.padding.large or 0
+                local tail_w = ListRow.textWidth(line,
+                                   ListRow.flatten(after), inner_w)
+                local plan = ListGeom.elasticWrapPlan{
+                    inner_w = inner_w, tail_w = tail_w, gap = gap,
+                    offer   = offer,   unit   = unit[i],
+                }
+                local flat = ListRow.flatten(before)
+                if not plan.wrap
+                        or ListRow.fitsOneLine(line, flat, plan.box_w) then
+                    return math.min(unit[i], offer)
+                end
+                -- Built once at the largest height it could get, then rebuilt
+                -- if it comes in short -- the same two-step the plain wrapping
+                -- path below uses, and for the same reason.
+                flat = balancedFirstLine(i, line, flat, plan.box_w)
+                local used
+                boxes[i], used = fitBox(line, flat, plan.box_w, offer)
+                -- elasticWrapPlan cleared this on `unit`, which is a TextWidget
+                -- probe carrying padding the box does not use, so an offer can
+                -- pass `>= unit * 2` and still buy only ONE line of the box's
+                -- own pitch. Balancing has then traded width on line 1 for a
+                -- line 2 that does not exist, and the single line it renders
+                -- shows LESS text than a plain truncation would. Abandon and
+                -- let the ordinary one-line path run at the full width.
+                if boxLines(boxes[i]) < 2 then
+                    boxes[i]:free()
+                    boxes[i] = nil
+                    return math.min(unit[i], offer)
+                end
+                tails[i] = { text = after, box_w = plan.box_w, gap = gap }
+                return used
+            end
             -- Fits as it is, or there is only room for one line anyway.
             -- Flattened ONCE, here: the probe and the box read the same
             -- string, and flattening per question doubled a per-line cost.
@@ -1370,13 +1670,9 @@ function ListRow.packRow(record, L, group_templates, text_w)
             -- It wraps. Built ONCE at the largest height it could be granted,
             -- and the box that answers is the box that gets drawn -- except
             -- when it comes in short, which is the only case that pays twice.
-            boxes[i] = wrapBox(line, flat, inner_w, offer)
-            local used = boxHeight(boxes[i])
-            if used < 1 then used = unit[i] end
-            if used < offer then
-                boxes[i]:free()
-                boxes[i] = wrapBox(line, flat, inner_w, used)
-            end
+            flat = balancedFirstLine(i, line, flat, inner_w)
+            local used
+            boxes[i], used = fitBox(line, flat, inner_w, offer)
             return used
         end,
     }
@@ -1388,6 +1684,7 @@ function ListRow.packRow(record, L, group_templates, text_w)
         if band then
             entries[#entries + 1] = { line = lines[i], text = texts[i],
                                       band_h = band, box = boxes[i],
+                                      tail = tails[i],
                                       template = group_templates
                                                  and group_templates[i] }
         elseif boxes[i] then
@@ -1426,6 +1723,7 @@ end
 -- And `opts.box` is the wrapping line's laid-out TextBoxWidget, which packRow
 -- already has because measuring one and building one are the same operation.
 function ListRow.textLine(record, line, width, pad, template, opts)
+    ListRow._star_record = record
     local inner_w = math.max(1, width - 2 * pad)
     local band_h  = (opts and opts.band_h) or line.band_h
     local text    = opts and opts.text
@@ -1443,20 +1741,6 @@ function ListRow.textLine(record, line, width, pad, template, opts)
     -- %bar split a line into left and right halves, which is a single-line
     -- idea. Wrapping wins because it is the more specific request -- a reader
     -- who wrote {x4} wants the paragraph.
-    if opts and opts.box then
-        -- packRow built it, at the height it granted, because laying the box
-        -- out IS how it measured the line. Its presence is what says this line
-        -- wrapped: there is no wrap COUNT any more, only what the row had room
-        -- for.
-        local box = opts.box
-        return HorizontalGroup:new{
-            align = "center",
-            HorizontalSpan:new{ width = pad },
-            box,
-            HorizontalSpan:new{ width = pad },
-        }
-    end
-
     -- One TextWidget, in a stated face. The face is a parameter rather than
     -- always line.face because an inline run brings its own.
     local function piece(s, face, bold, max_w, trunc_left)
@@ -1481,6 +1765,8 @@ function ListRow.textLine(record, line, width, pad, template, opts)
             face          = face or line.face,
             bold          = bold,
             fgcolor       = line.fgcolor,
+            -- The book's star row, in the star colour (nil almost always).
+            runs          = StarRuns.inText(record, s),
             -- nil leaves TextWidget's own default in place, which is what the
             -- one-line row must have; 0 trims the decoration for a multi-line
             -- item (see ListGeom.textBands).
@@ -1563,6 +1849,41 @@ function ListRow.textLine(record, line, width, pad, template, opts)
         return hg
     end
 
+    -- ── The wrapping path, continued ───────────────────────────────────────
+    --
+    -- Placed AFTER seg so a wrapped line's right-hand tail is built the same
+    -- way every other side is, inline runs included.
+    if opts and opts.box then
+        -- packRow built it, at the height it granted, because laying the box
+        -- out IS how it measured the line. Its presence is what says this line
+        -- wrapped: there is no wrap COUNT any more, only what the row had room
+        -- for.
+        local box  = opts.box
+        local tail = opts.tail
+        if not (tail and tail.text and tail.text ~= "") then
+            return HorizontalGroup:new{
+                align = "center",
+                HorizontalSpan:new{ width = pad },
+                box,
+                HorizontalSpan:new{ width = pad },
+            }
+        end
+        -- A wrapped %spacer line: the left side is the box, the tail sits at
+        -- the right of the FIRST line. align = "top" is what puts it there --
+        -- centred against a three-line box it would float to the middle line,
+        -- which reads as a stray value rather than a heading's companion.
+        local a_widget = seg(tail.text, math.max(1, inner_w - tail.box_w))
+        local a_w      = a_widget:getSize().w
+        local slack    = math.max(0, inner_w - tail.box_w - a_w)
+        local hg = HorizontalGroup:new{ align = "top" }
+        hg[#hg + 1] = HorizontalSpan:new{ width = pad }
+        hg[#hg + 1] = box
+        if slack > 0 then hg[#hg + 1] = HorizontalSpan:new{ width = slack } end
+        hg[#hg + 1] = a_widget
+        hg[#hg + 1] = HorizontalSpan:new{ width = pad }
+        return hg
+    end
+
     local content
     local kind, e_start, e_stop, e_mod = findElastic(text)
     if not kind then
@@ -1623,7 +1944,7 @@ function ListRow.textLine(record, line, width, pad, template, opts)
         --    floor too.
         local MIN_KEEP = 0.3
         if (b_w + a_w) > inner_w then
-            local trunc_gap = Size.padding.large
+            local trunc_gap = Space.padding.large
             local avail_a   = inner_w - b_w - trunc_gap
             local min_abs = 0
             do
@@ -1661,8 +1982,8 @@ function ListRow.textLine(record, line, width, pad, template, opts)
         -- %spacer needs none: the span IS the gap.
         local pre_gap, post_gap = 0, 0
         if kind == "bar" then
-            if b_widget and not before:match("%s$") then pre_gap  = Size.padding.small end
-            if a_widget and not after:match("^%s")  then post_gap = Size.padding.small end
+            if b_widget and not before:match("%s$") then pre_gap  = Space.padding.small end
+            if a_widget and not after:match("^%s")  then post_gap = Space.padding.small end
         end
         local elastic_w = math.max(0, inner_w - b_w - a_w - pre_gap - post_gap)
 
@@ -1682,7 +2003,10 @@ function ListRow.textLine(record, line, width, pad, template, opts)
                 bar_w = math.max(2, math.floor(elastic_w
                     * ListGeom.relativeBarFraction(record and record.page_count)))
             end
-            hg[#hg + 1] = ListRow.bar(line, bar_w, record and record.book_pct,
+            -- A book marked finished without being opened has no position;
+            -- it fills (issue 487). See ListGeom.barFraction.
+            hg[#hg + 1] = ListRow.bar(line, bar_w, ListGeom.barFraction(
+                                          record and record.book_pct, record and record.status),
                                       band_h)
             if bar_w < elastic_w then
                 hg[#hg + 1] = HorizontalSpan:new{ width = elastic_w - bar_w }
@@ -1784,8 +2108,8 @@ function ListRow.new(opts)
     -- naming %book_pct twice still costs one sidecar read.
     local record = Lines.recordFor(item)
 
-    -- A folder or a stack does not render as a book: chevron instead of a
-    -- cover, its own name and member count instead of the user's templates.
+    -- A folder or a stack does not render as a book: no cover cell, its own
+    -- name and member count instead of the user's templates.
     -- nil for a plain book, which is the common case and pays nothing.
     -- See lib/bookshelf_list_group.lua for why this is hardcoded and why it
     -- borrows the user's line STYLES rather than setting its own.
@@ -1796,7 +2120,7 @@ function ListRow.new(opts)
 
     -- Held so onTap/onDoubleTap can set SpineWidget.last_tapped on it (see
     -- below); stays nil when covers are switched off, and for a group row,
-    -- whose cover cell is a chevron with no cover to squeeze into.
+    -- which has no cover cell.
     local spine_widget
 
     -- cover | text lines stacked. The cover cell is content_h tall -- the whole
@@ -1831,10 +2155,9 @@ function ListRow.new(opts)
     -- making the full row like a button with a border that gets thicker on
     -- tap, exactly the same behaviour as the cover view".
     --
-    -- Everything below -- cover cell, text column, deck, chevron -- is skipped
-    -- for it. There is no template to expand (a catalogue entry has no fields
-    -- a book template names), no artwork to fan, and the chevron said "this
-    -- opens" about a row that now visibly IS a button.
+    -- Everything below -- cover cell, text column, deck -- is skipped for it.
+    -- There is no template to expand (a catalogue entry has no fields a book
+    -- template names) and no artwork to fan; the row visibly IS a button.
     --
     -- The tick gutter is the exception and stays: a bulk selection is a state
     -- of the whole shelf, and a row that quietly opted out of showing it would
@@ -1862,9 +2185,8 @@ function ListRow.new(opts)
     if fill_tile then
         group[#group + 1] = fill_tile
     else
-        -- NO COVER CELL ON A GROUP ROW. The chevron used to stand in it; it is
-        -- at the far right now, past the deck (see ListGroup.chevron), and
-        -- nothing else belongs in a folder's cover column. Reclaiming the
+        -- NO COVER CELL ON A GROUP ROW. Nothing belongs in a folder's cover
+        -- column. Reclaiming the
         -- width is half of the ruling -- "left aligned to help title/book
         -- count" -- and it is what makes a group's text start at the row's
         -- left edge rather than indented to line up with book thumbnails.
@@ -1878,6 +2200,17 @@ function ListRow.new(opts)
                 -- title column two pixels to its right. The grid keeps its
                 -- lettered placeholder; only this caller opts out.
                 bare_placeholder = true,
+                -- Read-status cues only: the pause badge, the recessed fade
+                -- and the completed bookmark / tickbox, all following the
+                -- SAME settings the grid reads (issue #365). No new toggle,
+                -- because the favourite badge already behaves this way --
+                -- it is gated on show_fav_badge alone, which is why it has
+                -- always shown up here and the status cues never did. That
+                -- asymmetry was an accident of which flag each one hung off,
+                -- not a decision. show_progress stays off: the top-edge bar
+                -- and the page-count pill are illegible at thumbnail size,
+                -- and the row's own token lines already carry both.
+                show_status = true,
                 -- Square corners, no drop shadow, and no shadow reservation
                 -- eating the row's height. A table cell is not a card: the
                 -- radius and the shadow are what make a grid tile read as an
@@ -1887,22 +2220,21 @@ function ListRow.new(opts)
                 -- chrome at every size they render at.
                 flat_thumb = true,
             }
-            group[#group + 1] = CenterContainer:new{
-                dimen = Geom:new{ w = cover_w, h = content_h },
-                spine_widget,
-            }
+            group[#group + 1] = ListRow.topCell(spine_widget, cover_w,
+                                               content_h)
             group[#group + 1] = HorizontalSpan:new{ width = gap }
         end
         -- A little breathing room where the tramline used to be, so the text
         -- does not start hard against the cover.
         group[#group + 1] = HorizontalSpan:new{ width = pad }
 
-        -- The group row's right-hand end: the fanned deck of member covers,
-        -- then the chevron. Built BEFORE the text so the text knows how much
+        -- The group row's right-hand end: the fanned deck of member covers
+        -- (issue 589 took the arrow after it away). Built BEFORE the text so
+        -- the text knows how much
         -- room it has -- overlaying them on a full-width column instead would
         -- let a long folder name run underneath, which looks fine on every
         -- folder in the test library and breaks on someone's.
-        local deck, deck_w, chevron, chev_w
+        local deck, deck_w
         local text_w = L.text_w
         if group_templates then
             -- The cover cell's width comes back to the row: a group does not
@@ -1912,13 +2244,10 @@ function ListRow.new(opts)
             -- The deck is COVER ARTWORK and answers to the cover setting. With
             -- covers switched off a fan of them is the one thing the reader
             -- has said they do not want.
-            -- What the pictures on this row may take, chevron included: the
-            -- deck is sized off the row HEIGHT and would otherwise outgrow the
-            -- row's own width in a narrow column. See ListGeom.ART_MAX_SHARE.
-            local art_budget = math.max(1,
-                ListGeom.artBudget(text_w) - ListGroup.chevronWidth(
-                    math.min(L.lines[1] and L.lines[1].band_h or content_h,
-                             content_h)))
+            -- What the pictures on this row may take: the deck is sized off
+            -- the row HEIGHT and would otherwise outgrow the row's own width
+            -- in a narrow column. See ListGeom.ART_MAX_SHARE.
+            local art_budget = math.max(1, ListGeom.artBudget(text_w))
             if cover_w > 0 then
                 deck, deck_w = ListGroup.deck(
                     ListGroup.deckBooks(item), content_h,
@@ -1934,8 +2263,8 @@ function ListRow.new(opts)
                     -- width.
                     local tile_h
                     deck_w, tile_h = ListGroup.slotWidth(content_h, art_budget)
-                    deck = ListGroup.tile(item, deck_w,
-                                          math.min(tile_h, content_h), {
+                    tile_h = math.min(tile_h, content_h)
+                    deck = ListGroup.tile(item, deck_w, tile_h, {
                         group_display = opts.group_display,
                         -- The ROW's own handlers: both tile widgets return
                         -- true from onTap whatever happens, so a tile without
@@ -1959,22 +2288,6 @@ function ListRow.new(opts)
                     if not deck then deck_w = nil end
                 end
             end
-            -- CENTRED in the row again. It was briefly aligned with the first
-            -- line, because on a bare OPDS row the name sat at the top with
-            -- the arrow floating below it pointing at nothing -- but the arrow
-            -- was never the problem there. The problem was an empty slot
-            -- beside it, and the tile above fills it: "that cover/card is what
-            -- keeps everything aligned and looking good in other tabs like
-            -- series." With an object in the slot, centre is where the arrow
-            -- belongs.
-            --
-            -- Sized against the first LINE, not the row, so it tracks the type
-            -- it sits beside -- the rule the bulk-select tick already follows.
-            local first_band = L.lines[1] and L.lines[1].band_h or content_h
-            first_band = math.min(first_band, content_h)
-            chev_w  = ListGroup.chevronWidth(first_band)
-            chevron = ListGroup.chevron(chev_w, content_h, first_band)
-            text_w = text_w - chev_w - gap
             if deck then text_w = text_w - deck_w - gap end
             text_w = math.max(1, text_w)
         end
@@ -2017,7 +2330,8 @@ function ListRow.new(opts)
             -- table rather than being written into it.
             text_col[#text_col + 1] = ListRow.textLine(
                 record, e.line, text_w, pad, e.template,
-                { text = e.text, band_h = e.band_h, box = e.box })
+                { text = e.text, band_h = e.band_h, box = e.box,
+                  tail = e.tail })
         end
         -- The other half of packRow's remainder: below the lines rather than
         -- above the last one, for a row whose bottom line had nothing to say.
@@ -2036,11 +2350,9 @@ function ListRow.new(opts)
         group[#group + 1] = text_col
         if deck then
             group[#group + 1] = HorizontalSpan:new{ width = gap }
-            group[#group + 1] = deck
-        end
-        if chevron then
-            group[#group + 1] = HorizontalSpan:new{ width = gap }
-            group[#group + 1] = chevron
+            -- The deck had no cell of its own and was centred by the row's
+            -- HorizontalGroup. See ListRow.topCell.
+            group[#group + 1] = ListRow.topCell(deck, deck_w, content_h)
         end
     end  -- fill_tile
 
@@ -2075,16 +2387,39 @@ function ListRow.new(opts)
     -- through it. The row's frame stays (it is the background and the ring
     -- reservation) and simply never colours in.
     local marks_itself = fill_tile ~= nil
+    -- Over a ground the card is a frame around nothing: no paper, and no
+    -- border either, because the border is drawn in ROW_BG when the row is
+    -- unfocused and would outline the very plate we are not painting. The
+    -- border's width is the focus ring's reservation, so its space is handed
+    -- to the padding instead -- drop it and every row in the band loses two
+    -- ring widths of height. A focused row still draws its ring, at the same
+    -- geometry as always.
+    --
+    -- Assigned through a branch rather than `over and nil or ROW_BG`, which
+    -- is ROW_BG every time: `nil` cannot survive an `and`/`or` chain.
+    local over_ground = ListRow.OVER_GROUND
+    local ring        = focused and not marks_itself
+    local card_bg     = ListRow.ROW_BG
+    local card_border = BORDER
+    local card_pad    = INNER
+    if over_ground then
+        card_bg = nil
+        if not ring then
+            card_border = 0
+            card_pad    = INNER + BORDER
+        end
+    end
     local content = FrameContainer:new{
-        bordersize = BORDER,
+        bordersize = card_border,
         radius     = RADIUS,
-        color      = (focused and not marks_itself) and ListRow.ROW_FG
-                     or ListRow.ROW_BG,
-        background = ListRow.ROW_BG,
+        color      = ring and ListRow.ROW_FG or ListRow.ROW_BG,
+        background = card_bg,
         margin     = OUTER,
-        padding    = INNER,
+        padding    = card_pad,
         group,
     }
+    -- Its border in the row ink on every colour screen (Color.colourBorder).
+    require("lib/bookshelf_color").colourBorder(content)
     -- No ring. Selection is the tint (focus) and the checkbox (bulk); a
     -- rectangle round the row as well was too much ink for a soft state,
     -- competed with the hairline rules, and read as a box round the PAIR on a
@@ -2092,6 +2427,24 @@ function ListRow.new(opts)
     -- see ListGeom.ROW_RING_DP, where that reservation is what lets the row be
     -- packed to the height of its own text.
     local card = content
+    -- A row is an opaque white card by design (see ROW_BG above: it draws its
+    -- own paper so a %spacer's elastic gap shows page white). With a wallpaper
+    -- behind the shelf that reasoning inverts -- the paper is exactly what
+    -- must stop being drawn -- but the row cannot simply go transparent,
+    -- because every TextBoxWidget inside it fills its own background too.
+    -- So the whole card composites as an alpha mask instead; one wrap covers
+    -- the frame and all its text at once. See lib/bookshelf_wallpaper.lua.
+    -- NO MASK. The card used to composite as an alpha mask so its opaque
+    -- white paper would stop covering the wallpaper. That works for text and
+    -- is wrong for everything else in the row: a mask has ONE colour and uses
+    -- luminance as coverage, so the cover inside it came out as a silhouette
+    -- -- and once the ink went white for the dark theme, an inverted one
+    -- (maintainer).
+    --
+    -- The row does not need inverting or masking. It needs its paper and its
+    -- ink to follow the theme, which is what ROW_BG and ROW_FG now do
+    -- (maintainer: "we just need to make the text white"). The cover is then
+    -- simply painted, as a picture should be.
     -- Centring a (content_w, content_h) card inside the full (width, row_h)
     -- box leaves exactly RING on every side.
     local positioned = CenterContainer:new{

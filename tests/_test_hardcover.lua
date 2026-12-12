@@ -89,6 +89,17 @@ package.loaded["hardcover/lib/hardcover_api"] = {
                             user = { name = "Reader One", username = "readerone" },
                         },
                     },
+                    spoiler_books = {
+                        {
+                            id = 502,
+                            rating = 5,
+                            review = "<p>The ending turns on the butler.</p>",
+                            review_has_spoilers = true,
+                            reviewed_at = "2026-05-02T00:00:00",
+                            likes_count = 7,
+                            user = { name = "Reader Two", username = "readertwo" },
+                        },
+                    },
                 },
             }
         end
@@ -159,6 +170,38 @@ test("linkBook stores a Bookshelf-owned link", function()
     local link = Hardcover.getLink("/books/a.epub")
     assert(link and link.book_id == 123, "missing book_id")
     assert(link.title == "A Book", "missing title")
+end)
+
+test("the bulk refresh list is the Hardcover plugin's table, as it always was", function()
+    reset()
+    -- A link of Bookshelf's that is not in the plugin's table is a stale
+    -- path (the plugin's table is kept in step on every link). Walking those
+    -- too took the PW5's list from 599 files to 768, each a request.
+    settings["bookshelf_hardcover_links"] = { ["/books/gone.epub"] = { book_id = 5, pages = 90 } }
+    Hardcover.invalidate()
+    for _i, fp in ipairs(Hardcover.linkedFiles()) do
+        assert(fp ~= "/books/gone.epub", "a stale link of Bookshelf's is in the refresh list")
+    end
+    assert(Hardcover.linkedPages()["/books/gone.epub"] == nil, "a stale link's pages were listed")
+end)
+
+test("connection: the Hardcover plugin signs in with an API key", function()
+    reset()
+    local c = Hardcover.connection()
+    assert(c.source == "hardcover" and c.label == "Hardcover plugin" and c.method == "api_key")
+end)
+
+test("re-linking keeps the cover and description choices", function()
+    reset()
+    assert(Hardcover.linkBook("/books/a.epub", { id = 123, title = "A Book" }))
+    assert(Hardcover.markUseCover("/books/a.epub", true))
+    assert(Hardcover.setUseDescription("/books/a.epub", false))
+    -- Select edition / Manual link: a fresh record for the same file.
+    assert(Hardcover.linkBook("/books/a.epub", { id = 777, title = "Other Edition" }))
+    local link = Hardcover.getLink("/books/a.epub")
+    assert(link.book_id == 777, "the re-link did not take")
+    assert(link.use_cover == true, "the re-link dropped use_cover")
+    assert(link.use_description == false, "the re-link dropped use_description")
 end)
 
 test("enrichBook shows Hardcover cover/description only on an explicit flag", function()
@@ -275,6 +318,11 @@ test("fetchReviews loads and caches non-spoiler Hardcover reviews", function()
     assert(#result.reviews == 1, "expected one non-spoiler review")
     assert(result.reviews[1].user_name == "Reader One", "missing reviewer")
     assert(result.reviews[1].text == "<p>Sharp and strange.</p>", "missing review text")
+    -- Spoiler reviews come in the same request, kept apart for the popup's
+    -- "Include spoilers" switch.
+    assert(type(result.spoiler_reviews) == "table" and #result.spoiler_reviews == 1,
+        "expected one spoiler review kept apart")
+    assert(result.spoiler_reviews[1].spoiler == true)
 
     local Api = package.loaded["hardcover/lib/hardcover_api"]
     local old_query = Api.query

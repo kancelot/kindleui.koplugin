@@ -5,6 +5,11 @@
 
 local _ok = pcall(require, "lib/bookshelf_i18n")  -- soft: tests stub-load without it
 local i18n = package.loaded["lib/bookshelf_i18n"]
+-- A require that FAILED under LuaJIT (which is what KOReader runs) leaves a
+-- sentinel value -- a garbage number, not nil -- in package.loaded. Reading it
+-- as a module then crashes tr() on its first call, which is the opposite of the
+-- soft degrade intended above.
+if type(i18n) ~= "table" then i18n = nil end
 local function tr(s) if i18n and i18n.gettext then return i18n.gettext(s) end; return s end
 
 local ok, AuthorName = pcall(require, "lib/bookshelf_author_name")
@@ -36,17 +41,35 @@ local SortEngine = {}
 local _pinyin_on  = false
 local _pinyin_gen = -1
 local _key_epoch  = 0
+-- "Ignore The, A, An when sorting" (issue 428). On by default, which is how
+-- titles and series have sorted since 120960a / issue 412; off sorts by the
+-- title and series name exactly as written, calibre's title_sort included.
+-- Rides the same epoch as the pinyin flag, for the same reason: the keys it
+-- changes are memoised on every record.
+local _articles_on = true
 
 local function refreshPinyinFlag()
-    if not (Store and Pinyin) then return end
+    if not Store then return end
     local gen = Store.generation()
     if gen == _pinyin_gen then return end
     _pinyin_gen = gen
-    local on = Store.read("cjk_pinyin_sort") == true
-    if on ~= _pinyin_on then
+    local on = Pinyin ~= nil and Store.read("cjk_pinyin_sort") == true
+    local articles = Store.read("sort_ignore_articles") ~= false
+    if on ~= _pinyin_on or articles ~= _articles_on then
         _pinyin_on = on
+        _articles_on = articles
         _key_epoch = _key_epoch + 1
     end
+end
+
+-- keySignature() -> a short string naming every setting that changes how a
+-- sort KEY is derived (pinyin, the leading-article rule). Sort LEVELS are
+-- the caller's own and already in its cache keys; these are not, so a cache
+-- of sorted results that left them out went on serving the old order after
+-- the setting changed -- until something else invalidated it.
+function SortEngine.keySignature()
+    refreshPinyinFlag()
+    return (_pinyin_on and "P" or "") .. (_articles_on and "" or "W")
 end
 
 local function ensureEpoch(b)
@@ -97,6 +120,21 @@ local STATUS_RANK_ACTIVE   = {
     finished = 4, complete = 4,
 }
 
+-- isFavourite(item) -> the book is in KOReader's default "favorites"
+-- collection. A plain table lookup on ReadCollection.coll (the same check the
+-- spine shelf and the favourite token make), so it is cheap enough to run on
+-- every one of the comparator's ~n*log(n) calls. Without ReadCollection (the
+-- standalone test harness) nothing is a favourite.
+local function isFavourite(item)
+    local fp = type(item) == "table" and item.filepath
+    if not fp then return false end
+    local ok, rc = pcall(require, "readcollection")
+    return ok and type(rc) == "table" and type(rc.coll) == "table"
+        and type(rc.coll.favorites) == "table"
+        and rc.coll.favorites[fp] ~= nil or false
+end
+SortEngine.isFavourite = isFavourite
+
 -- nil-safe comparator helper. Returns -1, 0, +1 so it composes cleanly.
 -- nil always sorts to the end (higher sort order).
 -- Sentinel return values for nil-handling. The chainedComparator detects
@@ -109,6 +147,97 @@ local SORT_TO_START = "__sort_to_start__" -- only b missing            -> a befo
 
 local function isMissing(v)
     return v == nil or v == ""
+end
+
+-- publishedOf(item) -> the publication year the Published sort orders by,
+-- or nil: the same year %published shows (lib/bookshelf_published: calibre,
+-- an OPDS catalogue's date, else the date read from the book's file). A book
+-- not read yet answers nil now and is queued for the background read, which
+-- clears this memo when it brings dates (clearPublishedMemo) so the shelf
+-- can sort again. Memoised per record: the comparator runs n log n times.
+local _pub_memo = setmetatable({}, { __mode = "k" })
+function SortEngine.clearPublishedMemo() _pub_memo = setmetatable({}, { __mode = "k" }) end
+
+function SortEngine.publishedOf(item)
+    if type(item) ~= "table" then return nil end
+    -- A Decades card: its decade (lib/bookshelf_book_repository getDecades).
+    if item.decade_year then return item.decade_year end
+    local m = _pub_memo[item]
+    if m == nil then
+        local ok, P = pcall(require, "lib/bookshelf_published")
+        -- A folder view's file entry ({ name, fp, attr }) has no filepath:
+        -- ask by its path. A folder entry has no year.
+        local rec = item
+        if not item.filepath and type(item.fp) == "string"
+                and not (item.attr and item.attr.mode == "directory") then
+            rec = { filepath = item.fp }
+        end
+        local y = ok and P and P.forRecord and P.forRecord(rec) or nil
+        m = tonumber(y) or false
+        _pub_memo[item] = m
+    end
+    return m or nil
+end
+
+-- pageCountOf(item) -> the count the Pages sort orders by.
+--
+-- Reddit report: "I'd like to have a chip that sorts books by length, but it
+-- doesn't appear that it works with the extracted numbers." Most sort paths
+-- hand the comparator light records, which carry no count for a reflowable
+-- book, and the one that backfills skips books with no sidecar -- exactly the
+-- never-opened books "Extract page counts" is for. So a record with no count
+-- of its own asks the repository's resolver (installed by
+-- bookshelf_book_repository, which this module must not require), once per
+-- record: the comparator runs n log n times. clearPageCountMemo() drops the
+-- answers when the counts change.
+local _page_memo = setmetatable({}, { __mode = "k" })
+local _page_resolver = nil
+
+function SortEngine.setPageCountResolver(fn) _page_resolver = fn end
+function SortEngine.clearPageCountMemo() _page_memo = setmetatable({}, { __mode = "k" }) end
+
+function SortEngine.pageCountOf(item)
+    if type(item) ~= "table" then return nil end
+    local v = item.page_count or item.total_pages
+    if v ~= nil or not _page_resolver or not item.filepath then return v end
+    local m = _page_memo[item]
+    if m == nil then
+        local ok, n = pcall(_page_resolver, item.filepath)
+        m = (ok and tonumber(n)) or false
+        _page_memo[item] = m
+    end
+    return m or nil
+end
+
+-- timeLeftOf(item) -> the minutes the Time left sort orders by (issue 602),
+-- or nil: what %book_time_left shows, from KOReader's reading statistics. A
+-- book never opened, one finished, and one the statistics know nothing of
+-- have no estimate. The repository installs the resolver (this module must
+-- not require it) and is asked once per record; clearTimeLeftMemo() drops
+-- the answers when reading has moved them.
+local _left_memo = setmetatable({}, { __mode = "k" })
+local _left_resolver = nil
+
+function SortEngine.setTimeLeftResolver(fn) _left_resolver = fn end
+function SortEngine.clearTimeLeftMemo() _left_memo = setmetatable({}, { __mode = "k" }) end
+
+function SortEngine.timeLeftOf(item)
+    if type(item) ~= "table" or not _left_resolver then return nil end
+    local m = _left_memo[item]
+    if m == nil then
+        -- A folder view's file entry ({ name, fp, attr }) has no filepath. A
+        -- folder, and a group of books, have no time of their own.
+        local fp = item.filepath
+        if not fp and type(item.fp) == "string"
+                and not (item.attr and item.attr.mode == "directory") then
+            fp = item.fp
+        end
+        local ok, n
+        if fp then ok, n = pcall(_left_resolver, fp) end
+        m = (ok and tonumber(n)) or false
+        _left_memo[item] = m
+    end
+    return m or nil
 end
 
 local function cmp(a, b)
@@ -185,6 +314,59 @@ end
 -- record onto the two field names read above before calling in.
 SortEngine.effectivePercent = effective_percent
 
+-- The author a GROUP sorts under, taken from its MEMBERS.
+--
+-- A series stack carries its books but no author of its own, so the fallback
+-- chain below used to reach b.series_name -- the SERIES TITLE -- and hand it
+-- to surnameSortKey, which duly parsed the last word of the title as a
+-- person's surname. "Sort by author surname" on a series shelf therefore
+-- ordered by the last word of each series name (issue #351).
+--
+-- The MODAL author, not the first. A series with a guest collaborator on one
+-- volume should still sort under whoever wrote the rest, and taking books[1]
+-- would make the answer depend on the order the members happen to be in.
+-- First-seen wins a tie, so the result is stable rather than pairs()-dependent.
+--
+-- Author cards do NOT take this path: a member's `author` field is the
+-- book's FIRST author, so on a co-authored book the modal member author is
+-- the wrong person for every card but the first author's (the second
+-- author's card sorted under the first author's surname, right beside it).
+-- Author shapes therefore carry the card's own name as `author`, which the
+-- fallback chain prefers over this function. Genre and collection cards
+-- change from "the genre name parsed as a surname" to "the modal author of
+-- its books", which is a different arbitrary answer to a question that has
+-- no meaningful one; neither orders genres usefully.
+local function groupAuthor(b)
+    -- BOTH member field names. A live group carries `books`; the SERIES shape
+    -- that is cached and handed to the comparator carries `books_meta`, which
+    -- is a different rebuild of the same list. Reading only `books` meant this
+    -- returned nil for exactly the shelf the issue was about.
+    local books = b.books or b.books_meta
+    if type(books) ~= "table" or #books == 0 then return nil end
+    local counts, order = {}, {}
+    for i = 1, #books do
+        local m = books[i]
+        -- One field per member, in the same preference order the record-level
+        -- chain uses, so a library that carries author_sort everywhere does not
+        -- split one author across two spellings of the same name.
+        local a = type(m) == "table"
+                  and (m.author_sort or m.author or m.authors) or nil
+        if type(a) == "string" and a ~= "" then
+            if counts[a] == nil then
+                counts[a] = 0
+                order[#order + 1] = a
+            end
+            counts[a] = counts[a] + 1
+        end
+    end
+    local best, best_n = nil, 0
+    for i = 1, #order do
+        local a = order[i]
+        if counts[a] > best_n then best, best_n = a, counts[a] end
+    end
+    return best
+end
+
 -- Memoized surname / given lookup. Caches on the record so a sort over
 -- 3000 books does 3000 parses, not ~35000 (one per comparison pair).
 --
@@ -202,8 +384,11 @@ SortEngine.effectivePercent = effective_percent
 --                                 author_sort covers, but it's all we
 --                                 have for non-Calibre libraries.
 --   3. b.author_surname        -- pre-parsed surname (rarely set)
---   4. b.series_name           -- group shape (Authors / Genres tab)
---   5. b.name                  -- lfs entry (Home folder cards, where the
+--   4. groupAuthor(b)          -- a GROUP's modal member author. Above
+--                                 series_name because a series stack's name
+--                                 is a TITLE, not a person (issue #351).
+--   5. b.series_name           -- group shape (Authors / Genres tab)
+--   6. b.name                  -- lfs entry (Home folder cards, where the
 --                                 folder name IS the author identifier)
 --
 -- Parent-folder name is NOT a fallback for book files: the flat library
@@ -225,6 +410,7 @@ local function cachedSurname(b)
         end
     end
     local raw = b.author or b.authors or b.author_surname
+             or groupAuthor(b)
              or b.series_name or b.name or ""
     if type(raw) ~= "string" then raw = "" end
     -- surnameSortKey strips leading particles ("de Maupassant" sorts
@@ -249,6 +435,7 @@ local function cachedGiven(b)
     ensureEpoch(b)
     if b._given_cache ~= nil then return b._given_cache end
     local raw = b.author or b.authors or b.author_name
+             or groupAuthor(b)
              or b.series_name or b.name or ""
     if type(raw) ~= "string" then raw = "" end
     local s = AuthorName and AuthorName.givenOf(raw) or raw
@@ -265,11 +452,47 @@ end
 -- Safe to cache on the record: hydration (including Hardcover
 -- applyMetadata's title/series overrides) finishes before any sort runs,
 -- and records are rebuilt whenever metadata changes.
+-- Prefer calibre's curated title_sort over the raw title, exactly as
+-- cachedSurname prefers author_sort over a derived surname. If calibre wrote
+-- one, the reader has already said how this book should file, and with
+-- calibre's own language-aware rules rather than our guess (issue 401).
+--
+-- Failing that, drop a leading English article. The author key's fallback is a
+-- heuristic too -- it parses a surname out of a name -- so this is the same
+-- bargain: curated data when there is some, a sensible guess when there is
+-- not, and ONE ordering either way. Without it a mixed library files "Locked
+-- Tomb, The" under L and "The Locked Tomb" under T on the same shelf, which is
+-- worse than either rule alone.
+--
+-- Three articles, whole word, leading only, never when the article is the
+-- whole title. Neutral rather than helpful for other languages -- "Der Herr
+-- der Ringe" files under D either way -- so it costs them nothing.
+local ARTICLES = { ["the"] = true, ["a"] = true, ["an"] = true }
+
+-- Never when the article is the whole string: stripping that leaves an empty
+-- key, an empty key is a missing one, and a missing one sinks to the end of
+-- the shelf. Lifted out of cachedTitleKey when the series key needed the same
+-- rule (issue 412) -- two copies of a heuristic drift.
+local function stripLeadingArticle(v)
+    if type(v) ~= "string" or v == "" then return v end
+    local first, rest = v:match("^(%a+)%s+(.+)$")
+    if first and ARTICLES[first:lower()] then return rest end
+    return v
+end
+
 local function cachedTitleKey(b)
     ensureEpoch(b)
     local v = b._title_key_cache
     if v == nil then
-        v = b.title or (b.doc_props and b.doc_props.display_title) or b.name
+        local raw = b.title or (b.doc_props and b.doc_props.display_title) or b.name
+        if _articles_on then
+            v = b.title_sort
+            if v == nil or v == "" then v = stripLeadingArticle(raw) end
+        else
+            -- As written: calibre's title_sort IS the article rule, so it
+            -- goes too.
+            v = raw
+        end
         v = (v ~= nil and v ~= "") and pinyinise(tostring(v):lower()) or false
         b._title_key_cache = v
     end
@@ -303,6 +526,43 @@ local function cachedSeriesKey(b)
     local v = b._series_key_cache
     if v == nil then
         v = b.series_name or b.series
+        -- A STANDALONE shape in a mixed group list has neither, and with no key
+        -- cmp's isMissing sends it to the end -- so a Series source showing
+        -- "standalone and books in series", sorted by Name (which on a group
+        -- chip IS the series_name key), came out partitioned: every series
+        -- group first, every loose book after, each run alphabetical
+        -- (issue 400). The standalone shape already carries title and filename
+        -- for exactly this reason; its own comment says they are there "so
+        -- _groupShapeCmp interleaves the mixed list for free".
+        --
+        -- Scoped to shapes flagged `standalone` so real Book records are
+        -- untouched. The author / library / genre / folder_flat chains sort
+        -- author_surname then series_name, and there a seriesless book belongs
+        -- AFTER that author's series runs rather than interleaved among them.
+        --
+        -- Mirror of the filename key's own fallback above (issue 235), which
+        -- repaired the same partitioning the other way round.
+        if (v == nil or v == "") and b.standalone then
+            v = b.title or b.filename
+        end
+        -- ISSUE 412. "books and series that start with the, a, an, etc. sort
+        -- based on that vs. the second word in the title/name." The Title key
+        -- has ignored a leading article since 120960a; a Series shelf sorts on
+        -- THIS key, so it had to learn the same rule.
+        --
+        -- Not by offering Title on that shelf, which is what the reporter
+        -- asked for: a series GROUP shape carries no title at all, so that key
+        -- would return nothing for every group and send the lot to the end of
+        -- the shelf -- issue 400 in reverse. One strip here instead reaches
+        -- all three shapes a Series shelf can hold: the group, the loose book
+        -- through the standalone fallback above, and the one-book series shown
+        -- as a card, which has a series_name and no title.
+        --
+        -- Calibre offers nothing to prefer here the way title_sort is
+        -- preferred for a book. It has no stored series sort field: it runs
+        -- its own title-sort algorithm over the series name when asked and
+        -- never persists the result, so the heuristic is all there is.
+        if _articles_on then v = stripLeadingArticle(v) end
         v = (v ~= nil and v ~= "") and pinyinise(tostring(v):lower()) or false
         b._series_key_cache = v
     end
@@ -322,26 +582,36 @@ end
 function SortEngine.sortKeyValue(item, key)
     if not item then return nil end
     refreshPinyinFlag()
+    -- THROUGH THE COMPARATORS' OWN MEMOS, never a second derivation of the
+    -- same idea. This function re-read item.title / item.series_name itself,
+    -- and so missed every refinement the keys gained afterwards: calibre's
+    -- title_sort (120960a), the leading-article strip (120960a, and 412 for
+    -- series), the standalone fallback (400) and the filepath-derived
+    -- filename (235). The visible order used those and the letter jump did
+    -- not, so a shelf sorted by title filed "The Locked Tomb" under L while
+    -- the jump looked for it under T.
     local v
     if key == "author_surname" then
         v = cachedSurname(item)
     elseif key == "author_name" then
         v = cachedGiven(item)
     elseif key == "title" then
-        v = item.title or (item.doc_props and item.doc_props.display_title) or item.name
+        v = cachedTitleKey(item)
     elseif key == "filename" then
-        v = item.filename or item.file or item.name or item.series_name
+        v = cachedFilenameKey(item)
     elseif key == "series_name" or key == "series_combined" then
-        v = item.series_name or item.series
+        v = cachedSeriesKey(item)
+    elseif key == "series_or_title" then
+        v = cachedSeriesKey(item) or cachedTitleKey(item)
     end
-    if type(v) ~= "string" or v == "" then
-        v = item.title or (item.doc_props and item.doc_props.display_title)
-            or item.name or item.filename or item.file or item.series_name
-        if type(v) ~= "string" or v == "" then return nil end
-    end
-    -- cachedSurname/cachedGiven already pinyinised; raw derivations here
-    -- (title/filename/series + the title-ish fallback) get the same
-    -- treatment so a letter jump lands where the visible sort placed it.
+    -- Every branch above hands back a key its memo has already lowercased and
+    -- pinyinised, so it is returned untouched.
+    if type(v) == "string" and v ~= "" then return v end
+    -- Keys with no string identity (dates, progress, counts) land here, and
+    -- so does a record the branch above found nothing for.
+    v = item.title or (item.doc_props and item.doc_props.display_title)
+        or item.name or item.filename or item.file or item.series_name
+    if type(v) ~= "string" or v == "" then return nil end
     return pinyinise(v:lower())
 end
 
@@ -382,6 +652,24 @@ SortEngine.KEYS = {
                             return cmp(tonumber(a.series_index or a.series_num),
                                        tonumber(b.series_index or b.series_num))
                         end },
+    -- Issue 437: one alphabet for series and standalones. A book in a series
+    -- files under its SERIES name, one without under its title, so "Adventure"
+    -- (a standalone) comes before the "Court" series instead of after every
+    -- series on the shelf, which is where series_name's missing-key rule sends
+    -- it. Within a series, index order, then title. The keys are the same
+    -- memoised, article-stripped forms series_name and title sort by.
+    series_or_title = { label = tr("Series, else title"), short = tr("Series or title"),
+                        comparator = function(a, b)
+                            local ka = cachedSeriesKey(a) or cachedTitleKey(a)
+                            local kb = cachedSeriesKey(b) or cachedTitleKey(b)
+                            -- Natural order, as titles sort: "Book 2" before "Book 10".
+                            local s = natCmp(ka, kb)
+                            if s ~= 0 then return s end
+                            s = cmp(tonumber(a.series_index or a.series_num),
+                                    tonumber(b.series_index or b.series_num))
+                            if s ~= 0 then return s end
+                            return natCmp(cachedTitleKey(a), cachedTitleKey(b))
+                        end },
     -- Book record: a.last_opened
     -- lfs entry:   a._last_read (when last_read prefetch ran)
     -- group shape: a.latest (most-recent last_opened among member books)
@@ -412,6 +700,12 @@ SortEngine.KEYS = {
                                 return cmp(STATUS_RANK_ACTIVE[a.read_status or a._status or "unread"] or 99,
                                            STATUS_RANK_ACTIVE[b.read_status or b._status or "unread"] or 99)
                             end },
+    -- Favourites (KOReader's default "favorites" collection) ahead of the
+    -- rest; ties fall to the next level, e.g. Reading 1st then Last opened.
+    favorites_first = { label = tr("Favorites first"), short = tr("Favorite 1st"),
+                        comparator = function(a, b)
+                            return cmp(isFavourite(a) and 1 or 2, isFavourite(b) and 1 or 2)
+                        end },
     -- Book record: a.date_added
     -- lfs entry:   a.attr.modification
     -- group shape: a.latest_added (max member mtime; set in _buildGroups so
@@ -425,6 +719,21 @@ SortEngine.KEYS = {
                             local bv = b.date_added or b.latest_added
                                     or (b.attr and b.attr.modification)
                             return cmp(av, bv)
+                        end },
+    -- The later of the two above (issue 519), the way a Kindle's home orders
+    -- its books: a new book goes to the front, and so does one just opened,
+    -- until the next new book pushes it back. Same fields as last_opened and
+    -- date_added, every shape; a missing side counts as never.
+    added_or_opened = { label = tr("Added or opened"), short = tr("Added/opened"),
+                        comparator = function(a, b)
+                            local function at(x)
+                                local o = tonumber(x.last_opened or x._last_read or x.latest) or 0
+                                local d = tonumber(x.date_added or x.latest_added
+                                    or (x.attr and x.attr.modification)) or 0
+                                local v = math.max(o, d)
+                                if v > 0 then return v end
+                            end
+                            return cmp(at(a), at(b))
                         end },
     -- Book record: a.size
     -- lfs entry:   a.attr.size
@@ -452,10 +761,41 @@ SortEngine.KEYS = {
                         end },
     -- Book record: a.page_count (from BIM / DocSettings stats.pages)
     -- group shape: a.total_pages (sum of member page counts)
+    -- A record with neither asks the repository (SortEngine.pageCountOf).
     page_count      = { label = tr("Page count"), short = tr("Pages"),
                         comparator = function(a, b)
-                            return cmp(a.page_count or a.total_pages,
-                                       b.page_count or b.total_pages)
+                            return cmp(SortEngine.pageCountOf(a),
+                                       SortEngine.pageCountOf(b))
+                        end },
+    -- Issue 580: the year %published shows. Groups have no year of their own
+    -- (nil ties them, so the next level decides).
+    published       = { label = tr("Publication year"), short = tr("Published"),
+                        comparator = function(a, b)
+                            return cmp(SortEngine.publishedOf(a), SortEngine.publishedOf(b))
+                        end },
+    -- Issue 602: the minutes %book_time_left shows. Only a book being read
+    -- has an estimate; the rest tie at the end, so the next level orders them.
+    time_left       = { label = tr("Time left"), short = tr("Time left"),
+                        comparator = function(a, b)
+                            return cmp(SortEngine.timeLeftOf(a), SortEngine.timeLeftOf(b))
+                        end },
+    -- Book record: a.collection_order (the `order` KOReader stores per item in
+    -- a collection; the repository's collection source copies it onto the
+    -- record). Meaningful only on a collection source -- everywhere else every
+    -- book is missing it, which cmp ties, so the level costs nothing and the
+    -- next one decides.
+    --
+    -- KOReader writes `order` only for a MANUALLY collated collection (see
+    -- ReadCollection:writeCollection); one carrying a collate of its own saves
+    -- nil for every item, and then this key ties across the board by the same
+    -- route. That is the intended behaviour, not a gap: it is what lets the
+    -- default pair this key with a real second level.
+    -- short repeats the label rather than a bare "Order": on its own in a
+    -- catalogue that msgid could be an instruction, a sequence or a purchase,
+    -- and "Name" already meant three different things here once.
+    collection_order = { label = tr("Collection order"), short = tr("Collection order"),
+                        comparator = function(a, b)
+                            return cmp(a.collection_order, b.collection_order)
                         end },
 }
 
@@ -463,11 +803,11 @@ SortEngine.KEYS = {
 -- usefulness on a typical library view, not alphabetically.
 SortEngine.ORDER = {
     "title", "filename", "author_surname", "author_name",
-    "series_name", "series_index", "series_combined",
-    "last_opened", "date_added",
-    "percent_read", "rating",
-    "read_status", "read_status_active",
-    "size", "page_count", "book_count",
+    "series_name", "series_index", "series_combined", "series_or_title",
+    "last_opened", "date_added", "added_or_opened",
+    "percent_read", "time_left", "rating",
+    "read_status", "read_status_active", "favorites_first",
+    "size", "page_count", "book_count", "published",
 }
 
 -- chainedComparator(priority): builds a single Lua-table-sort comparator from

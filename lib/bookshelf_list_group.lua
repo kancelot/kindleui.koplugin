@@ -52,30 +52,15 @@ local CenterContainer = require("ui/widget/container/centercontainer")
 local Geom           = require("ui/geometry")
 local OverlapGroup   = require("ui/widget/overlapgroup")
 local Screen         = require("device").screen
+local Space          = require("lib/bookshelf_space")
 local CoverProgress  = require("lib/bookshelf_cover_progress")
 local BookshelfSettings = require("lib/bookshelf_settings_store")
 local Repo           = require("lib/bookshelf_book_repository")
 local _              = require("lib/bookshelf_i18n").gettext
+local N_ = require("lib/bookshelf_plural").ngettext
 
 local Group = {}
 
--- chevron-right, U+E841 in the bundled symbols face. PUA only: a non-PUA
--- codepoint has segfaulted this plugin before, and that face covers
--- U+E000..U+F8FF and nothing else (see bookshelf_cover_progress.lua's note on
--- GLYPH_DOWNLOADED).
-Group.CHEVRON = "\u{e841}"
-
--- How much of the cover cell's height the chevron fills. Sized off the cell
--- rather than off the font so it stays proportional when the row's density
--- changes -- at list_font_scale 60 a fixed-size glyph would overflow the
--- thumbnail slot it is standing in for.
---
--- 0.38 rather than the 0.55 first tried. A chevron is a signpost, not the
--- subject of the row: at 0.55 on a two-line row it rendered about twice the
--- cap height of the folder name beside it and pulled the eye down the column
--- of arrows instead of down the column of names. Measured against a 97px row
--- on a PW5, where this puts it at roughly the height of the title's capitals.
-local CHEVRON_FILL = 0.38
 
 -- ── The count ──────────────────────────────────────────────────────────────
 
@@ -96,7 +81,9 @@ end
 -- carries its members inline.
 local function memberPaths(item)
     if item.kind == "folder" then
-        if not item.path then return nil end
+        -- A shelf of shelves' tile has no path; it brings its shelf's books
+        -- with it (BookshelfWidget:_subShelfItems, issue 527).
+        if not item.path then return item.member_fps end
         return Repo.getFolderBookPaths(item.path)
     end
     if item.books then
@@ -134,8 +121,7 @@ function Group.countText(item, selection)
     if item.is_opds_nav then
         local n = tonumber(item.nav_item_count)
         if not n or n < 1 then return nil end
-        if n == 1 then return _("1 book") end
-        return string.format(_("%d books"), n)
+        return string.format(N_("%d book", "%d books", n), n)
     end
 
     local paths = memberPaths(item)
@@ -163,46 +149,7 @@ function Group.countText(item, selection)
         return string.format(_("%d of %d finished"), f, total)
     end
 
-    if total == 1 then return _("1 book") end
-    return string.format(_("%d books"), total)
-end
-
--- ── The cover cell ─────────────────────────────────────────────────────────
-
--- chevron(width, height, glyph_h) -> a widget filling that cell with a right
--- chevron. `glyph_h` is what the glyph is sized against; the cell's own height
--- when omitted.
---
--- It is NOT a cover, and that is the point. A group's first book would give a
--- real one -- it is what the cover grid's stack tiles show -- and at thumbnail
--- size in a table that is exactly the problem: one arbitrary member's artwork,
--- too small to recognise, is indistinguishable from a book row. The chevron
--- says "this opens into something", which is the one thing artwork cannot say.
---
--- It moved to the RIGHT-HAND END of the row once the deck arrived, on the
--- maintainer's ruling: "moved the chevron the right of the books, and left
--- aligned to help title/book count". Two things fall out of that. The row
--- reads name, count, then the books it holds, then the way in -- and with the
--- cover cell gone the group's text starts at the row's left edge instead of
--- indented to line up with book thumbnails, which is the clearest signal yet
--- that a folder is not a book. There it is sized against the first LINE
--- rather than the row, the way the bulk-select tick is: a disclosure arrow
--- beside the title, not a signpost the height of the whole row.
-function Group.chevron(width, height, glyph_h)
-    local size = math.max(8, math.floor((glyph_h or height) * CHEVRON_FILL))
-    local glyph = CoverProgress.buildGlyphWidget(
-        Group.CHEVRON, size, Blitbuffer.COLOR_BLACK)
-    return CenterContainer:new{
-        dimen = Geom:new{ w = width, h = height },
-        glyph,
-    }
-end
-
--- chevronWidth(glyph_h) -> the cell width that arrow wants at the row's right.
--- Square on its glyph size, so it reserves no more of the row than the arrow
--- actually occupies.
-function Group.chevronWidth(glyph_h)
-    return math.max(8, math.floor((glyph_h or 0) * CHEVRON_FILL))
+    return string.format(N_("%d book", "%d books", total), total)
 end
 
 -- ── The deck ───────────────────────────────────────────────────────────────
@@ -222,9 +169,7 @@ end
 -- the space that is actually free: a group has two lines to say against a
 -- book's four or five, so on the maintainer's layout there were 750 empty
 -- pixels beside "Southern Reach / 4 books". The deck fills the emptiness that
--- made the row look broken, at full thumbnail size, and the chevron stays in
--- the cover cell saying "this opens into something" -- which artwork alone
--- does not say.
+-- made the row look broken, at full thumbnail size.
 Group.DECK_MAX = 4
 
 -- How many configured lines a row needs before a group with no covers gets the
@@ -355,6 +300,9 @@ end
 --
 -- opts.front  "left" (default) or "right" -- which end of the fan is on top.
 --
+-- Returns the widget, its total WIDTH, and its HEIGHT -- see the return itself
+-- for why the height is worth asking for.
+--
 -- EACH CARD KEEPS THE COVER GRID'S OWN CARD CHROME -- rounded corners and a
 -- drop shadow -- which is what separates one card from the next. The first
 -- version drew flat thumbnails in hairline frames instead, on the reasoning
@@ -377,35 +325,52 @@ function Group.deck(books, height, opts)
     local SpineWidget = require("lib/bookshelf_spine_widget")
     -- The SLOT, sized so the CARD inside it comes out at the book aspect:
     -- SpineWidget takes its shadow reservation off whatever it is handed.
-    local shadow = SpineWidget.SHADOW_OFFSET or Screen:scaleBySize(4)
+    local shadow = SpineWidget.SHADOW_OFFSET or Space.px(4)
     local card_w, card_h = Group.slotWidth(height)
-    local step   = math.max(shadow * 2, math.floor(card_w * DECK_STEP))
-    local n      = math.min(#books, Group.DECK_MAX)
-    local total  = card_w + (n - 1) * step
+    local n = math.min(#books, Group.DECK_MAX)
 
     -- opts.max_w: the row's art budget. What it bounds is the FAN's total, not
     -- one card -- the row pays for the whole spread, and a deck sized only by
     -- the row height grew past the row's own width in a multi-column list
     -- (ListGeom.ART_MAX_SHARE has the crash that caused).
     --
+    -- SOLVED AGAINST THE WIDEST FAN A DECK CAN EVER SHOW, not against this
+    -- row's. The card size is then a function of the row height and the budget
+    -- and nothing else, which is the point: "the books should always stay the
+    -- same size as if there were 4 to display".
+    --
+    -- Against this row's own fan it was a function of the MEMBER COUNT. A
+    -- one-book series got span = 1 and a four-book series 1 + 3*DECK_STEP, so
+    -- the sparse row was handed a card 1.84x wider -- and slotWidth keeps the
+    -- book aspect, so 1.84x taller too. Worse, a sparse row could clear the
+    -- budget outright and never be capped at all while its neighbour was. Down
+    -- a column of series the artwork appeared to change size at random.
+    --
     -- Solved rather than looped: `step` is card_w * DECK_STEP except at its
-    -- shadow floor, so total = card_w * (1 + (n-1)*DECK_STEP) and one division
-    -- lands it. The floor case can still overshoot, and then cards come off
-    -- the back of the fan -- fewer books shown is a better answer than a fan
-    -- wider than the row it sits in.
-    if opts.max_w and opts.max_w >= 1 and total > opts.max_w then
-        local span = 1 + (n - 1) * DECK_STEP
+    -- shadow floor, so a full fan is card_w * (1 + (DECK_MAX-1)*DECK_STEP) and
+    -- one division lands it.
+    local span = 1 + (Group.DECK_MAX - 1) * DECK_STEP
+    if opts.max_w and opts.max_w >= 1 and card_w * span > opts.max_w then
         card_w, card_h = Group.slotWidth(height,
             math.max(1, math.floor(opts.max_w / span)))
-        step  = math.max(shadow * 2, math.floor(card_w * DECK_STEP))
-        total = card_w + (n - 1) * step
-        while n > 1 and total > opts.max_w do
-            n = n - 1
-            total = card_w + (n - 1) * step
-        end
         -- Below the height a deck is legible at, this is not a deck. nil sends
         -- the caller to the tile fallback, which has its own width guard.
+        --
+        -- Judged on the FULL-FAN card, so a column either draws decks or does
+        -- not: a sparse row squeezing in under the floor its neighbours failed
+        -- would be the same raggedness by another route.
         if card_h < DECK_MIN_H then return nil end
+    end
+
+    local step  = math.max(shadow * 2, math.floor(card_w * DECK_STEP))
+    local total = card_w + (n - 1) * step
+    -- The shadow floor on `step` can still overshoot the budget, and then cards
+    -- come off the back of the fan -- fewer books shown is a better answer than
+    -- a fan wider than the row it sits in. The CARD keeps its size through
+    -- this; only the spread shortens.
+    while n > 1 and opts.max_w and opts.max_w >= 1 and total > opts.max_w do
+        n = n - 1
+        total = card_w + (n - 1) * step
     end
 
     local group = OverlapGroup:new{
@@ -429,7 +394,12 @@ function Group.deck(books, height, opts)
             (opts.front == "right") and (n - i) * step or (i - 1) * step, 0 }
         group[#group + 1] = card
     end
-    return group, total
+    -- THE HEIGHT COMES BACK TOO, and it is not always the height that went in.
+    -- The max_w branch above narrows the card, and a narrower card keeps the
+    -- book aspect by losing height -- so on a tall row in a narrow column the
+    -- fan is a fraction of what it was offered. The row aligns the disclosure
+    -- arrow to the stack, and cannot do that against a height it has to guess.
+    return group, total, card_h
 end
 
 -- Group.tile(item, width, height, opts) -> the cover grid's own tile for this
@@ -479,9 +449,9 @@ end
 -- two the card spends: two is the floor where the label has exactly no room,
 -- and a card with no room for a single glyph is not worth the slot.
 local function minTileWidth()
-    local Size = require("ui/size")
+    local Space = require("lib/bookshelf_space")
     local FolderCard = require("lib/bookshelf_folder_card")
-    return (FolderCard.SHADOW_OFFSET or 0) + 4 * Size.padding.large
+    return (FolderCard.SHADOW_OFFSET or 0) + 4 * Space.padding.large
 end
 
 -- Build a tile, or nil if it will not build.
@@ -523,6 +493,22 @@ function Group.tile(item, width, height, opts)
     -- leave the row with nothing in it at all.
     if width < minTileWidth() then return nil end
     if not opts.fill_row and height < DECK_MIN_H then return nil end
+    -- A shelf of shelves' "+ Add shelf" fills its row as a dashed-outline
+    -- button (bookshelf_add_tile), not a card.
+    if item.add_subshelf then
+        return built(require("lib/bookshelf_add_tile"), {
+            width          = width,
+            height         = height,
+            label          = item.label,
+            item           = item,
+            on_tap         = opts.on_tap and function() return opts.on_tap() end,
+            on_hold        = opts.on_hold and function() return opts.on_hold() end,
+            is_selected    = opts.selected or nil,
+            reserve_shadow = false,
+            ink            = require("lib/bookshelf_list_row").ROW_FG,
+            no_fill        = true,
+        })
+    end
     local StackDisplay = require("lib/bookshelf_stack_display")
     local is_nav = item.kind == "opds_nav"
     if is_nav or item.kind == "folder" then
@@ -597,8 +583,12 @@ end
 -- as a button, not a book" -- and drives its border off is_selected, which is
 -- what the cover grid thickens when a tap lands. Handing that widget the whole
 -- row is all "exactly the same behaviour as the cover view" takes.
+--
+-- A shelf of shelves' "+ Add shelf" tile is the same kind of thing: a button
+-- named by its label, with nothing to fan or count.
 function Group.fillsRow(item)
-    return type(item) == "table" and item.kind == "opds_nav"
+    return type(item) == "table"
+        and (item.kind == "opds_nav" or item.add_subshelf == true)
 end
 
 -- The slot a tile or a deck occupies, so the two agree and a row with either
@@ -612,7 +602,7 @@ end
 function Group.slotWidth(height, max_w)
     local ListGeom = require("lib/bookshelf_list_geom")
     local SpineWidget = require("lib/bookshelf_spine_widget")
-    local shadow = SpineWidget.SHADOW_OFFSET or Screen:scaleBySize(4)
+    local shadow = SpineWidget.SHADOW_OFFSET or Space.px(4)
     local w, h = ListGeom.thumbSize(height - shadow, 0,
                                     max_w and (max_w - shadow) or nil)
     return w + shadow, h + shadow

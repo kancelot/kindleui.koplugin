@@ -48,6 +48,8 @@ package.loaded["lib/bookshelf_spine_widget"] = {
 -- proportion as a 264dpi Paperwhite, so the floor the tests assert against is
 -- the one the device computes.
 package.loaded["ui/size"] = { padding = { large = 21, small = 4, default = 14 } }
+package.loaded["lib/bookshelf_space"] = { padding = { large = 21, small = 4, default = 14 },
+    px = function(v) return math.ceil(v * 2) end }
 package.loaded["lib/bookshelf_folder_card"] = { SHADOW_OFFSET = 8 }
 package.loaded["lib/bookshelf_folder_stack"] = {
     new = function(_self, t) return t end,
@@ -166,6 +168,27 @@ t.test("a count switched off costs no folder walk", function()
     STORE["stack_count_badge_mode"] = "off"
     Group.countText(folder("/f", 200), nil)
     eq(walks, 0, "the recursive walk must not run for a count nobody asked for")
+end)
+
+t.test("a shelf of shelves' tile counts the books it brings (issue 527)", function()
+    reset()
+    STORE["stack_count_badge_mode"]   = "all"
+    STORE["stack_count_badge_format"] = "finished_total"
+    PROGRESS["/x/1.epub"] = { status = "finished" }
+    local tile = { kind = "folder", label = "Favs", subshelf_id = "s1",
+                   member_fps = { "/x/1.epub", "/x/2.epub", "/x/3.epub" } }
+    eq(Group.countText(tile, nil), "1 of 3 finished")
+    eq(walks, 0, "a sub-shelf tile has no path to walk")
+end)
+
+t.test("a sub-shelf tile follows the folder setting", function()
+    reset()
+    local tile = { kind = "folder", label = "Favs", subshelf_id = "s1",
+                   member_fps = { "/x/1.epub" } }
+    STORE["stack_count_badge_mode"] = "groups"
+    assert(Group.countText(tile, nil) == nil, "groups-only must leave it uncounted")
+    STORE["stack_count_badge_mode"] = "folders"
+    eq(Group.countText(tile, nil), "1 book")
 end)
 
 t.test("one book is not '1 books'", function()
@@ -312,7 +335,7 @@ t.test("a group with no members has no deck", function()
     eq(Group.deck({}, 200), nil)
 end)
 
-t.test("a short row keeps the chevron alone", function()
+t.test("a row too short for a readable card gets no deck", function()
     reset()
     -- A one-line list row is about 60px on a Paperwhite, and four cards fanned
     -- across it are 40px wide each: a smear rather than an illustration.
@@ -351,6 +374,78 @@ t.test("the fan's width follows the members, not the maximum", function()
         "step %d against a %dpx card is not a stack, it is a row", step, w1))
 end)
 
+-- ── The deck's HEIGHT, which the row has to align to ───────────────────────
+--
+-- The row hands the deck the row's height and gets back a fan that may be
+-- SHORTER than that: opts.max_w caps the fan's total WIDTH, and a narrower card
+-- keeps the book aspect by losing height. Until the deck reported it, the row
+-- had no way to know what it actually got, and could not align to it.
+
+t.test("the deck reports the height its cards came out at", function()
+    reset()
+    local deck, _w, h = Group.deck(stackOf(4).books, 200, { front = "left" })
+    assert(deck, "expected a deck")
+    eq(h, deck.dimen.h, "the reported height must be the fan's own")
+end)
+
+t.test("a width-capped deck reports the SHORTER height, not the row", function()
+    reset()
+    local tall = 600
+    local deck, w, h = Group.deck(stackOf(4).books, tall,
+                                  { front = "left", max_w = 200 })
+    assert(deck, "expected a deck")
+    assert(w <= 200, "the fan must honour the budget it was given, got " .. w)
+    eq(h, deck.dimen.h)
+    assert(h < tall, string.format(
+        "a fan capped to 200px wide cannot still be %dpx tall (got %s)",
+        tall, tostring(h)))
+end)
+
+-- ── ONE CARD SIZE PER COLUMN, whatever a row holds ────────────────────────
+--
+-- The card used to be solved against THIS row's fan: span = 1 + (n-1)*STEP, so
+-- a one-book stack was allowed a card 1.84x wider than a four-book stack in the
+-- very same column -- and slotWidth keeps the book aspect, so 1.84x taller as
+-- well. Down a column of series that reads as the artwork changing size at
+-- random. The card is now solved against the widest fan a deck can ever show,
+-- so its size is a function of the row and the budget and nothing else.
+
+local function cardOf(n, height, max_w)
+    local deck, w, h = Group.deck(stackOf(n).books, height,
+                                  { front = "left", max_w = max_w })
+    assert(deck, "expected a deck for " .. n .. " books")
+    -- Every card in a fan is built at the same size; the first will do.
+    return deck[1].width, h, w
+end
+
+t.test("the cards are one size whatever the stack holds", function()
+    reset()
+    -- A tall row in a column narrow enough for the budget to bite: the case
+    -- where this was visible.
+    local w1, h1 = cardOf(1, 600, 200)
+    local w2, h2 = cardOf(2, 600, 200)
+    local w4, h4 = cardOf(4, 600, 200)
+    local w7, h7 = cardOf(7, 600, 200)
+    eq(w1, w4, "a one-book stack must not draw a wider card than a full fan")
+    eq(w2, w4)
+    eq(w7, w4, "over DECK_MAX changes nothing -- the fan is capped at four")
+    eq(h1, h4, "nor a taller one")
+    eq(h2, h4)
+    eq(h7, h4)
+end)
+
+t.test("the fan still gets narrower with fewer books", function()
+    reset()
+    -- The CARD is constant; the SPREAD is not. A two-book stack must not
+    -- reserve the width of four, or the text column pays for cards that are
+    -- never dealt.
+    local _w1, _h1, fan1 = cardOf(1, 600, 200)
+    local _w4, _h4, fan4 = cardOf(4, 600, 200)
+    assert(fan1 < fan4, string.format(
+        "a single card (%d) must be narrower than a fan of four (%d)",
+        fan1, fan4))
+end)
+
 t.test("member 1 is the front card in both arrangements", function()
     reset()
     -- OverlapGroup draws in array order, so the card on top is the final
@@ -371,18 +466,19 @@ t.test("member 1 is the front card in both arrangements", function()
     eq(foffs[1], 0)             -- member 3, painted first, leftmost
 end)
 
-t.test("the chevron is sized against what it is given", function()
-    reset()
-    -- At the row's right it is sized off the first LINE, not the row, so the
-    -- arrow tracks the type beside it instead of being a signpost the height
-    -- of a four-line item.
-    local small = Group.chevronWidth(40)
-    local big   = Group.chevronWidth(200)
-    assert(big > small, "a taller reference must give a bigger arrow")
-    -- Never zero, whatever it is handed: a nil reference is a missing line,
-    -- not a request for an invisible affordance.
-    assert(Group.chevronWidth(nil) >= 8)
-    assert(Group.chevronWidth(0) >= 8)
+-- Issue 589: the small arrow at the right of a group row is gone. It took
+-- width from the text and the deck, and was drawn in black whatever the
+-- shelf's ink colour (a dark panel showed it wrong). The deck already says
+-- the row holds books, and a tap on the row opens it as before.
+t.test("a group row draws no arrow, and nothing is left to draw one (589)", function()
+    local lg = io.open("lib/bookshelf_list_group.lua"):read("*a")
+    local lr = io.open("lib/bookshelf_list_row.lua"):read("*a")
+    for _, pat in ipairs({ "function Group.chevron", "Group.CHEVRON", "CHEVRON_FILL" }) do
+        assert(not lg:find(pat, 1, true), "bookshelf_list_group.lua still has " .. pat)
+    end
+    for _, pat in ipairs({ "ListGroup.chevron", "chevronBand" }) do
+        assert(not lr:find(pat, 1, true), "bookshelf_list_row.lua still has " .. pat)
+    end
 end)
 
 t.test("an OPDS subcatalogue counts what the feed declares, or says nothing",

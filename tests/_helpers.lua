@@ -19,22 +19,51 @@ local M = {}
 --   t.test("name", function() assert(...) end)
 --   t.done()
 function M.runner()
-    local pass, fail = 0, 0
-    return {
+    local pass, fail, skip = 0, 0, 0
+    local skipped = {}
+    local t
+    t = {
         test = function(name, fn)
             local ok, err = pcall(fn)
             if ok then
                 pass = pass + 1
+            elseif type(err) == "table" and err.__skip then
+                pass = pass - 0        -- neither passed nor failed
+                skip = skip + 1
+                skipped[#skipped + 1] = name .. " (" .. tostring(err.why) .. ")"
             else
                 fail = fail + 1
                 io.stderr:write("FAIL  " .. name .. "\n  " .. tostring(err) .. "\n")
             end
         end,
+        -- A test that cannot run HERE, for a stated reason -- typically that
+        -- the KOReader tree it reads is not installed beside the checkout.
+        --
+        -- Twelve suites called this before it existed. It never bit on a dev
+        -- machine, because the skip branch is the one NOT taken when KOReader
+        -- is present; CI has no KOReader, took the branch, and died on
+        -- "attempt to call a nil value (field 'skip')" -- reported as a
+        -- failure, which is the opposite of what the caller meant.
+        --
+        -- Raises rather than returns: callers write `return t.skip(...)` from
+        -- inside the test body, and a plain return could not tell the runner
+        -- anything. The table marker keeps it clear of a real error(), which
+        -- is always a string here.
+        skip = function(why)
+            error({ __skip = true, why = why or "not applicable here" }, 0)
+        end,
         done = function()
-            io.stdout:write(("PASS %d  FAIL %d\n"):format(pass, fail))
+            if skip > 0 then
+                for _i = 1, #skipped do
+                    io.stdout:write("SKIP  " .. skipped[_i] .. "\n")
+                end
+            end
+            io.stdout:write(("PASS %d  FAIL %d%s\n"):format(
+                pass, fail, skip > 0 and ("  SKIP " .. skip) or ""))
             if fail > 0 then os.exit(1) end
         end,
     }
+    return t
 end
 
 -- Assert deep value/sequence equality (scalars + flat arrays); returns got so
@@ -150,6 +179,22 @@ function M.install_hardcover_cache_fake()
     }
 end
 
+-- M.realSpineShelfFn(name) -> SpineShelf.<name> as written in
+-- lib/bookshelf_spine_shelf.lua, cut out of the source and run alone. The
+-- shelf module is too big to load in a pure-Lua suite, and a copy of a
+-- setting's reader in a test checks the copy: this checks what the editor
+-- writes against what the shelf reads. Only for a function that needs nothing
+-- of the module but its own body (leanFor, twistFor); one that reaches for
+-- another of the module's functions fails when called.
+function M.realSpineShelfFn(name)
+    local f = assert(io.open("lib/bookshelf_spine_shelf.lua"))
+    local ss = f:read("*a")
+    f:close()
+    local body = assert(ss:match("\nfunction SpineShelf%." .. name .. "%b()\n.-\nend\n"),
+        "SpineShelf." .. name .. " moved")
+    return assert(load("local SpineShelf = {}\n" .. body .. "\nreturn SpineShelf." .. name))()
+end
+
 -- M.shelf_record(fp, extra) -- a record shaped like the ones the shelf
 -- actually renders.
 --
@@ -196,6 +241,35 @@ function M.shelf_record(fp, extra)
     }
     for k, v in pairs(extra or {}) do b[k] = v end
     return b
+end
+
+-- statCmd(what, quoted_path) -> a shell command printing one stat field, for the
+-- suites that fake lfs over `sh`. GNU stat (Linux, CI) and BSD stat (macOS)
+-- spell the same fields differently, so each command tries GNU first and falls
+-- back to BSD; the caller's `2>/dev/null` swallows the loser's usage error.
+--   "mtime"    seconds since the epoch
+--   "size"     bytes
+--   "mtime_ns" a string whose first ".<digits>" is the sub-second part
+local STAT_FORMS = {
+    mtime    = { gnu = "-c %Y",  bsd = "-f %m"  },
+    size     = { gnu = "-c %s",  bsd = "-f %z"  },
+    mtime_ns = { gnu = "-c %y",  bsd = "-f %Fm" },
+}
+function M.statCmd(what, quoted_path)
+    local f = assert(STAT_FORMS[what], "unknown stat field: " .. tostring(what))
+    return "(stat " .. f.gnu .. " " .. quoted_path
+        .. " || stat " .. f.bsd .. " " .. quoted_path .. ")"
+end
+
+-- touchAtCmd(epoch_secs, quoted_path) -> a shell command setting a file's mtime.
+-- GNU touch takes `-d @<epoch>`; BSD touch (macOS) has no @-form, so it falls
+-- back to `-t` with the same instant rendered by BSD `date -r` (both read local
+-- time, so they agree).
+function M.touchAtCmd(epoch, quoted_path)
+    epoch = math.floor(tonumber(epoch))
+    return string.format(
+        "(touch -d @%d %s || touch -t \"$(date -r %d +%%Y%%m%%d%%H%%M.%%S)\" %s)",
+        epoch, quoted_path, epoch, quoted_path)
 end
 
 return M

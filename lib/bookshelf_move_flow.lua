@@ -5,6 +5,7 @@
 -- the confirm/report logic exists exactly once.
 
 local _ = require("lib/bookshelf_i18n").gettext
+local N_ = require("lib/bookshelf_plural").ngettext
 
 local MoveFlow = {}
 
@@ -48,6 +49,7 @@ local function showMoveConfirm(args)
         alignment = "center",
         width     = dialog.title_group_width or math.floor(Screen:getWidth() * 0.6),
     })
+    require("lib/bookshelf_gesture_zones").passSwipesOn(dialog)
     UIManager:show(dialog)
 end
 
@@ -157,7 +159,7 @@ end
 local function offShelfWarning(dest_dir)
     local FileOps = require("lib/bookshelf_file_ops")
     local BookshelfSettings = require("lib/bookshelf_settings_store")
-    local home  = G_reader_settings:readSetting("home_dir") or "/"
+    local home  = require("lib/bookshelf_home_dir").get() or "/"
     local depth = BookshelfSettings.read("latest_walk_depth") or 3
     if FileOps.isVisibleOnShelf(dest_dir, home, depth) then return nil end
     local dest_depth = FileOps.shelfDepth(dest_dir, home)
@@ -201,8 +203,7 @@ end
 
 local function summaryToast(summary)
     local n = #summary.moved
-    local bits = { n == 1 and _("Moved 1 book.")
-        or string.format(_("Moved %d books."), n) }
+    local bits = { string.format(N_("Moved %d book.", "Moved %d books.", n), n) }
     local skip_n = 0
     for _r, n in pairs(summary.skipped) do skip_n = skip_n + n end
     if skip_n > 0 then
@@ -257,8 +258,7 @@ function MoveFlow.moveBooks(opts)
                 lines[#lines + 1] = warn
             end
             showMoveConfirm{
-                title       = #plan.moves == 1 and _("Move 1 book")
-                    or string.format(_("Move %d books"), #plan.moves),
+                title       = string.format(N_("Move %d book", "Move %d books", #plan.moves), #plan.moves),
                 prompt      = table.concat(lines, "\n"),
                 ok_text     = _("Move"),
                 ok_callback = function()
@@ -402,6 +402,38 @@ function MoveFlow.renameFolder(opts)
     }
     UIManager:show(input)
     input:onShowKeyboard()
+end
+
+-- MoveFlow.deleteFolder{ bw, folder_path } (456): asks, naming the folder
+-- and how many books go with it, then deletes it and everything in it.
+local DELETE_ERRORS = {
+    missing = _("Folder no longer exists."),
+    home    = _("Cannot delete the home folder."),
+    in_use  = _("Cannot delete this folder: a book inside it is currently open."),
+    error   = _("Failed to delete folder."),
+}
+function MoveFlow.deleteFolder(opts)
+    local FileOps = require("lib/bookshelf_file_ops")
+    local folder = FileOps.normDir(opts.folder_path)
+    local ok_b, books = pcall(FileOps.listBooksUnder, folder)
+    local n = ok_b and books and #books or 0
+    local T = require("ffi/util").template
+    local count = T(N_("%1 book", "%1 books", n), n)
+    showMoveConfirm{
+        title   = _("Delete folder?"),
+        prompt  = T(_("%1 and everything in it, including %2.\n\nThis cannot be undone."),
+            FileOps.basename(folder), count),
+        ok_text = _("Delete"),
+        ok_callback = function()
+            local ok, err = FileOps.deleteFolder(folder)
+            if ok then
+                afterFolderChanged(opts.bw)
+                notify(T(_("Deleted %1."), FileOps.basename(folder)), 3)
+            else
+                notify(DELETE_ERRORS[err] or DELETE_ERRORS.error, 3)
+            end
+        end,
+    }
 end
 
 return MoveFlow

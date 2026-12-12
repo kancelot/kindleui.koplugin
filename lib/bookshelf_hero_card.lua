@@ -18,17 +18,81 @@ local VerticalSpan    = require("ui/widget/verticalspan")
 local OverlapGroup    = require("ui/widget/overlapgroup")
 local LineWidget      = require("ui/widget/linewidget")
 local TextBoxWidget   = require("ui/widget/textboxwidget")
-local TextWidget      = require("ui/widget/textwidget")
+local TextWidget      = require("lib/bookshelf_colour_text")
 local Geom            = require("ui/geometry")
 local GestureRange    = require("ui/gesturerange")
 local Size            = require("ui/size")
+local Space           = require("lib/bookshelf_space")
 local Font            = require("ui/font")
+local logger          = require("logger")
+local _gettime        = require("lib/bookshelf_gettime")
 local BFont           = require("lib/bookshelf_fonts")
 local Blitbuffer      = require("ffi/blitbuffer")
 local Screen          = require("device").screen
+
+-- The shelf theme's text colour. KOReader's TextWidget defaults to black, and
+-- a night frame inverts that to white -- which is why the hero has never
+-- needed to say. Under a dark shelf on a light device nothing inverts, so
+-- black title text lands on a black panel.
+local _ink_memo = nil
+-- buildStatusRow(..., ink): the ink its text takes, for a row standing on a
+-- ground other than the shelf's (set only while it builds).
+local _ink_override = nil
+local function _ink()
+    -- type(), not ~= nil: a Blitbuffer colour raises on a compare with nil.
+    if type(_ink_override) ~= "nil" then return _ink_override end
+    -- Twelve call sites per hero build; the answer moves only with the
+    -- settings generation or the night flag.
+    local gen   = BookshelfSettings.generation and BookshelfSettings.generation() or 0
+    local night = require("lib/bookshelf_night_mode_sync").active()
+    local m = _ink_memo
+    if m and m.gen == gen and m.night == night then return m.v end
+    local v
+    local ok, CP = pcall(require, "lib/bookshelf_cover_progress")
+    -- Colors > Panel text (or a panel colour's own) before the shelf's ink:
+    -- this is text on the top panel.
+    if ok and CP and CP.panelInk then v = CP.panelInk() end
+    if type(v) == "nil" and ok and CP and CP.ink then v = CP.ink() end
+    _ink_memo = { gen = gen, night = night, v = v }
+    return v
+end
+
+-- Which text-block widget the column builds with. Over a painted ground (a
+-- wallpaper, or the dark theme's own page) a stock TextBoxWidget blits an
+-- opaque box, so the column used to be rendered a second time through
+-- Wallpaper.mask as one single-colour stencil. TransparentTextBox composites
+-- through its own render instead, per block, so the second render of the
+-- text is gone (the stencil survives only around the progress bar, see
+-- HeroCard.buildStatusRow). On a plain page the stock widget's straight blit is the
+-- cheaper of the two and there is nothing to show through anyway.
+--
+-- Module state, set at the top of every _buildRightColumn from the card's
+-- has_wallpaper. A build that throws leaves it as it was, and the worst that
+-- does to the NEXT build is a transparent render over a plain page, which
+-- looks identical.
+local TransparentTextBox = require("lib/bookshelf_transparent_text")
+local _over_ground = false
+local function textBoxClass()
+    return _over_ground and TransparentTextBox or TextBoxWidget
+end
 local SpineWidget     = require("lib/bookshelf_spine_widget")
 local Tokens          = require("lib/bookshelf_tokens")
 local Regions         = require("lib/bookshelf_hero_regions")
+local StarRuns        = require("lib/bookshelf_star_runs")
+local RunTextBox      = require("lib/bookshelf_run_text_box")
+
+-- The rating stars' own colour (issue 594, lib/bookshelf_star_runs). A
+-- template's text is searched for the star rows of the book being built just
+-- before it is drawn, so the stars are coloured wherever the template put
+-- them. Module state like _over_ground: set by _setStarRuns at the top of
+-- each way into the panel.
+local _star_book = nil
+local function _setStarRuns(book)
+    _star_book = book
+end
+local function _runsIn(text)
+    return StarRuns.inText(_star_book, text)
+end
 local HeroBar         = require("lib/bookshelf_hero_bar")
 local TextSegments    = require("lib/bookshelf_text_segments")
 local TextFit         = require("lib/bookshelf_text_fit")
@@ -38,6 +102,8 @@ local HC_HALF_STAR  = "\xef\x84\xa3" -- nf-fa-star_half_empty (U+F123)
 local HC_EMPTY_STAR = "\xef\x80\x86" -- nf-fa-star_o          (U+F006)
 
 local HeroCard = InputContainer:extend{
+    -- Set by the shelf when something is painted behind the card.
+    has_wallpaper = false,
     book                = nil,
     width               = nil,
     height              = nil,
@@ -166,21 +232,26 @@ function HeroCard:init()
 end
 
 function HeroCard:_renderEmpty()
-    return FrameContainer:new{
+    -- Its border in the ink on every colour screen (Color.colourBorder).
+    return require("lib/bookshelf_color").colourBorder(FrameContainer:new{
         width      = self.width,
         height     = self.height,
         bordersize = Size.border.thin,
+        -- FrameContainer's border defaults to black, which on a dark panel is
+        -- an outline nobody can see.
+        color      = _ink(),
         padding    = 0,
         CenterContainer:new{
             dimen = Geom:new{ w = self.width, h = self.height },
-            TextBoxWidget:new{
-                text      = "Welcome to Bookshelf · Tap a cover to start reading",
+            (self.has_wallpaper and TransparentTextBox or TextBoxWidget):new{
+                text      = require("lib/bookshelf_i18n").gettext("Welcome to Bookshelf · Tap a cover to start reading"),
                 face      = fontFace("infofont", 14),
-                width     = self.width - Size.padding.large * 2,
+                fgcolor   = _ink(),
+                width     = self.width - Space.padding.large * 2,
                 alignment = "center",
             },
         },
-    }
+    })
 end
 
 -- Resolve a region's face: honour the user's saved font_face when set,
@@ -213,11 +284,13 @@ local function _buildSegmentedInline(text, face, bold, max_width, truncate_left)
     -- right-anchored tail -- battery/wifi/etc -- stays and the cut sits by the spacer).
     if max_width or not bold or not text:find("[\x80-\xFF]") then
         return TextWidget:new{ text = text, face = face, bold = bold or false,
+            fgcolor = _ink(), runs = _runsIn(text),
             max_width = max_width, truncate_left = truncate_left or false }
     end
     local segments = TextSegments.labelSegments(text)
     if #segments <= 1 then
-        return TextWidget:new{ text = text, face = face, bold = bold }
+        return TextWidget:new{ text = text, face = face, bold = bold,
+                               fgcolor = _ink(), runs = _runsIn(text) }
     end
     local hg = HorizontalGroup:new{ align = "center" }
     for _i, seg in ipairs(segments) do
@@ -225,6 +298,9 @@ local function _buildSegmentedInline(text, face, bold, max_width, truncate_left)
             text = seg.text,
             face = face,
             bold = seg.class == "text",
+            fgcolor = _ink(),
+            -- A star row is all icon glyphs, so it is whole inside one piece.
+            runs = _runsIn(seg.text),
         }
     end
     return hg
@@ -276,7 +352,11 @@ local function buildText(text, region, width, max_height)
                     text    = seg.text,
                     face    = face,
                     bold    = seg.class == "text",
-                    fgcolor = Blitbuffer.COLOR_BLACK,
+                    -- Was hard black. That is the status line and the hero's
+                    -- bold segments, which under a dark shelf land on a dark
+                    -- panel.
+                    fgcolor = _ink() or Blitbuffer.COLOR_BLACK,
+                    runs    = _runsIn(seg.text),
                 }
             end
             -- HorizontalGroup doesn't honour region.alignment the way
@@ -294,10 +374,15 @@ local function buildText(text, region, width, max_height)
             return LeftContainer:new{ dimen = dimen, hg }
         end
     end
-    return TextBoxWidget:new{
+    -- Star rows in wrapped text take their colour through RunTextBox, which
+    -- lets KOReader lay the text out and recolours the stars where they land.
+    local runs = _runsIn(rendered)
+    return (runs and RunTextBox or textBoxClass()):new{
         text        = rendered,
+        runs        = runs,
         face        = face,
         bold        = is_bold,
+        fgcolor     = _ink(),
         width       = width,
         alignment   = region.alignment or "left",
         -- region.line_height (em multiplier) overrides TextBoxWidget's
@@ -313,11 +398,38 @@ local function buildText(text, region, width, max_height)
     }
 end
 
+-- titleCapH(title_lh, cover_h, top_used, reserve) -> the most height the
+-- title may take: two lines, three in a tall panel (a cover at least
+-- TALL_LINES title lines high), and never more than the room left
+-- above the author and metadata lines, nor less than one line. A very long
+-- title (four lines: Chronicles of an Aristocrat Reborn in Another World...)
+-- otherwise pushed the description and every pill out of the panel.
+local function titleCapH(title_lh, cover_h, top_used, reserve)
+    local TALL_LINES = 7
+    local lines = (cover_h >= TALL_LINES * title_lh) and 3 or 2
+    local room = math.max(math.floor(title_lh), cover_h - top_used - reserve)
+    return math.min(math.floor(lines * title_lh), room)
+end
+
 -- Forward declaration so HeroCard.buildStatusRow below can reference
 -- buildLine before the function body is parsed. Lua free-variable
 -- resolution captures by lexical position, so without this the call
 -- inside buildStatusRow would resolve to a missing global.
 local buildLine
+
+-- communityRating(book, source_remote) -> the display-only rating the top
+-- panel shows in place of the reader's tappable stars, or nil: a remote
+-- source book's own (community_rating, out of five), or, for a MangaDex
+-- download (a panel built from the file, which holds no such rating), what
+-- its remote record shows, unless the reader rated the book themselves.
+-- Asked of MangaDex only when it is already loaded.
+function HeroCard.communityRating(book, source_remote)
+    if type(book) ~= "table" then return nil end
+    if source_remote then return tonumber(book.community_rating) end
+    if tonumber(book.rating) then return nil end
+    local MD = package.loaded["lib/bookshelf_mangadex_source"]
+    return type(MD) == "table" and MD.downloadRating and tonumber(MD.downloadRating(book.filepath)) or nil
+end
 
 -- buildStatusRow(book, state, width) — module-level helper that produces the
 -- exact status block (status TextBoxWidget + hairline + small gap) rendered
@@ -329,11 +441,125 @@ local buildLine
 -- the status text. Normal-mode hero passes default; collapsed-mode strip
 -- passes false because the chip strip below it serves the same separator
 -- role and doubling up reads as visual noise.
-function HeroCard.buildStatusRow(book, state, width, with_hairline)
+-- buildJobRow(region, width) -> the status line's stand-in while a
+-- background job runs (lib/bookshelf_scan_progress), or nil when none is:
+-- what it is doing, a bar, and Stop. One height whatever the text, so each
+-- progress tick swaps the strip in place. Drawn in the status region's face
+-- and the shelf's ink, and the bar is the %bar token's own, so it follows the
+-- reader's bar style and colours on every theme.
+-- quoteShown(template, text, book, blurb) -> true when the description area
+-- is showing this book's %quote and not its blurb: the template has %quote
+-- and the text it expanded to holds the highlight. What the template says is
+-- not enough: "[if:quote]%quote[/if][if:not quote]%description[/if]" shows
+-- one or the other, book by book (issue 599). blurb: the book's %description
+-- as expanded, when the template has that token too; the blurb on screen
+-- keeps the tap on the book's details, as before.
+function HeroCard.quoteShown(template, text, book, blurb)
+    if type(template) ~= "string" or type(text) ~= "string" then return false end
+    if not (template:find("%%quote%f[^%w_]") or template:find("%%quote$")) then return false end
+    if type(blurb) == "string" then
+        local head = blurb:gsub("^%s+", ""):sub(1, 40)
+        if head ~= "" and text:find(head, 1, true) then return false end
+    end
+    local ok, q = pcall(function()
+        return require("lib/bookshelf_quotes").forBook(book and book.filepath)
+    end)
+    if not (ok and type(q) == "table" and type(q.text) == "string" and q.text ~= "") then return false end
+    return text:find(q.text, 1, true) ~= nil
+end
+
+function HeroCard.buildJobRow(region, width)
+    local ok_p, Progress = pcall(require, "lib/bookshelf_scan_progress")
+    local job = ok_p and Progress.active() and Progress.job()
+    if not job then return nil end
+    region = region or {}
+    local face = regionFace(region)
+    local ink  = _ink() or Blitbuffer.COLOR_BLACK
+    local gap  = Space.padding.large
+    local _    = require("lib/bookshelf_i18n").gettext
+    -- Filled with the ink and lettered in the panel's own ground (black on
+    -- white by day, flipped on a dark shelf), so it stands out in the line.
+    -- A size down from the line's text, so the filled box sits inside the
+    -- row's height rather than pressing on the hairline below.
+    local paper = Blitbuffer.COLOR_WHITE
+    local ok_cp, CP = pcall(require, "lib/bookshelf_cover_progress")
+    if ok_cp and CP and CP.resolvedColors then
+        local ok_c, colors = pcall(CP.resolvedColors)
+        if ok_c and colors and colors.panel_bg then paper = colors.panel_tint or colors.panel_bg end
+    end
+    local label_size = math.max(8, math.floor((region.font_size or 14) * 0.85 + 0.5))
+    local label = TextWidget:new{
+        text = _("Stop"),
+        face = fontFace(region.font_face, label_size, false),
+        fgcolor = paper,
+        bold = true,
+    }
+    local stop_frame = FrameContainer:new{
+        bordersize = 0,
+        radius     = Space.radius.button,
+        padding    = 0,
+        padding_top    = Space.padding.tiny,
+        padding_bottom = Space.padding.tiny,
+        padding_left   = Space.padding.large,
+        padding_right  = Space.padding.large,
+        margin     = 0,
+        background = ink,
+        label,
+    }
+    local stop = InputContainer:new{
+        dimen = Geom:new{ w = stop_frame:getSize().w, h = stop_frame:getSize().h },
+        stop_frame,
+    }
+    stop.ges_events = { Tap = { GestureRange:new{ ges = "tap", range = stop.dimen } } }
+    function stop:onTap()
+        Progress.stop()
+        return true
+    end
+    local stop_w = stop.dimen.w
+    local bar_w  = math.floor(width * 0.28)
+    local text_w = math.max(0, width - bar_w - stop_w - 2 * gap)
+    local text = job.title or ""
+    local icon = Progress.icon and Progress.icon()
+    if icon then text = icon .. " " .. text end
+    if job.detail and job.detail ~= "" then text = text .. "  \xC2\xB7  " .. job.detail end
+    local text_widget = _buildSegmentedInline(text, face, region.bold or false, text_w, false)
+    local bar = buildLine("%bar", region, bar_w, { book_pct = job.fraction or 0 }, nil, true)
+    local h = math.max(text_widget:getSize().h, bar:getSize().h, stop.dimen.h)
+    local function cell(w, widget)
+        return LeftContainer:new{ dimen = Geom:new{ w = w, h = h }, widget }
+    end
+    -- Air under the row, so the Stop box does not sit on the hairline below.
+    return VerticalGroup:new{ align = "left", HorizontalGroup:new{
+        align = "center",
+        cell(text_w, text_widget),
+        HorizontalSpan:new{ width = gap },
+        CenterContainer:new{ dimen = Geom:new{ w = bar_w, h = h }, bar },
+        HorizontalSpan:new{ width = gap },
+        CenterContainer:new{ dimen = Geom:new{ w = stop_w, h = h }, stop },
+    }, VerticalSpan:new{ width = Space.padding.default } }
+end
+
+-- allow_job (5th): shelf surfaces pass true, so a running background job's
+-- progress takes the line's place (shown even when the line is switched
+-- off). The reader's copy of the line (bookshelf_reader_status) does not.
+local function _buildStatusRow(book, state, width, with_hairline, allow_job)
     if with_hairline == nil then with_hairline = true end
     local regions = Regions.read()
+    local job_row = allow_job and HeroCard.buildJobRow(regions.status, width)
+    if job_row then
+        local vg = VerticalGroup:new{ align = "left", job_row }
+        if with_hairline then
+            vg[#vg + 1] = LineWidget:new{
+                dimen      = Geom:new{ w = width, h = Size.line.medium },
+                background = Blitbuffer.gray(0.4),
+            }
+            vg[#vg + 1] = VerticalSpan:new{ width = Space.padding.default }
+        end
+        return vg
+    end
     if not regions.status or regions.status.disabled then return nil end
     if not book then return nil end
+    _setStarRuns(book)
     -- This is the FULL-WIDTH status line (micro-module hero + full-screen
     -- overlay), so [if:full_width]…[/if] in the template activates here but not
     -- in the narrow cover-view status (_buildRightColumn, which passes the raw
@@ -350,9 +576,21 @@ function HeroCard.buildStatusRow(book, state, width, with_hairline)
             dimen      = Geom:new{ w = width, h = Size.line.medium },
             background = Blitbuffer.gray(0.4),
         }
-        vg[#vg + 1] = VerticalSpan:new{ width = Size.padding.default }
+        vg[#vg + 1] = VerticalSpan:new{ width = Space.padding.default }
     end
     return vg
+end
+
+-- ink (optional): the colour its text takes instead of the shelf's, for a
+-- row on another ground (the full-screen view on plain white inside a book,
+-- where a dark theme's ink would be white on white).
+function HeroCard.buildStatusRow(book, state, width, with_hairline, allow_job, ink)
+    if type(ink) == "nil" then return _buildStatusRow(book, state, width, with_hairline, allow_job) end
+    _ink_override = ink
+    local ok, row = pcall(_buildStatusRow, book, state, width, with_hairline, allow_job)
+    _ink_override = nil
+    if not ok then error(row, 0) end
+    return row
 end
 
 -- buildLine: if `expanded` contains an elastic token (%bar or %spacer),
@@ -459,8 +697,8 @@ buildLine = function(expanded, region, width, book, max_height, single_line)
     -- %spacer the elastic widget IS the gap -- adding padding around it
     -- would just shift the right text inward by a few pixels.
     local apply_gap  = (kind == "bar")
-    local before_gap = (apply_gap and b_widget and not before:match("%s$")) and Size.padding.small or 0
-    local after_gap  = (apply_gap and a_widget and not after:match("^%s"))  and Size.padding.small or 0
+    local before_gap = (apply_gap and b_widget and not before:match("%s$")) and Space.padding.small or 0
+    local after_gap  = (apply_gap and a_widget and not after:match("^%s"))  and Space.padding.small or 0
 
     -- #170: a %spacer line must stay on ONE line within `width`. When the two
     -- sides together overflow, the centred HorizontalGroup renders at its
@@ -471,7 +709,7 @@ buildLine = function(expanded, region, width, book, max_height, single_line)
         -- Reserve a little separation so a truncated line reads
         -- "4:27 PM   …right", not "4:27 PM…right" -- the leftover becomes the
         -- elastic span (gap) between the two sides.
-        local trunc_gap = Size.padding.large
+        local trunc_gap = Space.padding.large
         if a_widget and (b_w + trunc_gap) < width then
             -- truncate_left: the after-spacer side is right-aligned, so keep its
             -- right-anchored tail and put the ellipsis by the spacer (issue #170).
@@ -511,28 +749,20 @@ buildLine = function(expanded, region, width, book, max_height, single_line)
         -- Resolve user-chosen Progress bar / Progress bar track colors for
         -- the hero strip:
         --
-        -- * Pacman has a fixed identity baked into bookends's render path
-        --   (yellow body, peach pellets) and ignores per-bar color
-        --   overrides. Skip the color plumbing entirely for this style
-        --   so the user's bar-color picks don't bleed in.
+        -- * Pacman has a fixed identity baked into the bar painter
+        --   (lib/bookshelf_bar_paint: yellow body, peach pellets) and
+        --   ignores per-bar color overrides. Skip the color plumbing
+        --   entirely for this style so the user's bar-color picks don't
+        --   bleed in.
         --
         -- * For every other style, only pass the color fields when the
-        --   user has actually picked something. Each bookends style has
+        --   user has actually picked something. Each painter style has
         --   its own internal defaults; passing bookshelf's default fill /
         --   track values (dark grey + white) would wash those out for
         --   users who never opened the colors menu.
         local colors
         if style ~= "pacman" then
-            local custom_fill  = BookshelfSettings.read("progress_fill")
-            local custom_track = BookshelfSettings.read("progress_track")
-            if custom_fill or custom_track then
-                local Color    = require("lib/bookshelf_color")
-                local is_color = Screen:isColorEnabled()
-                colors = {
-                    fill = custom_fill and Color.parseColorValue(custom_fill, is_color) or nil,
-                    bg   = custom_track and Color.parseColorValue(custom_track, is_color) or nil,
-                }
-            end
+            colors = require("lib/bookshelf_cover_progress").pickedBarColors()
         end
         -- {rel}: shorten the bar in proportion to the book's length, and hand
         -- the pixels it gives up to a plain gap AFTER it, so every bar starts
@@ -544,6 +774,15 @@ buildLine = function(expanded, region, width, book, max_height, single_line)
                 elastic_w * ListGeom.relativeBarFraction(book and book.page_count)))
             slack = elastic_w - bar_w
         end
+        -- A bar in picked colours on a colour screen keeps them over a
+        -- wallpaper too (see the mask below): the track is left see-through
+        -- unless one was picked, and the border takes the ink, which is what
+        -- the mask used to make of both. false = transparent to both painters.
+        local keeps_colour = colors ~= nil and Screen:isColorEnabled()
+        if keeps_colour and _over_ground then
+            if type(colors.bg) == "nil" then colors.bg = false end
+            if type(colors.border) == "nil" then colors.border = _ink() end
+        end
         elastic_widget = HeroBar:new{
             width      = bar_w,
             height     = bar_h,
@@ -551,6 +790,21 @@ buildLine = function(expanded, region, width, book, max_height, single_line)
             style      = style,
             colors     = colors,
         }
+        -- The bar is the one thing in the column that still goes through the
+        -- stencil. Its default track is a white fill, and over a wallpaper
+        -- there is no one colour to paint a track in; the stencil makes the
+        -- track nothing and the fill and border densities of the ink, which
+        -- is the look the whole column had when it was masked. It is a strip
+        -- a few thousand pixels big, so the second render costs nothing
+        -- worth measuring, unlike the text blocks it used to be wrapped with.
+        --
+        -- Except a bar in picked colours on a colour screen: a mask has ONE
+        -- colour, so it turned a red bar the grey of red (reported). Its
+        -- see-through track and ink border are set up above instead.
+        if _over_ground and not keeps_colour then
+            local ok, Wallpaper = pcall(require, "lib/bookshelf_wallpaper")
+            if ok then elastic_widget = Wallpaper.mask(true, elastic_widget, _ink()) end
+        end
         if slack > 0 then
             local hg_bar = HorizontalGroup:new{ align = "center" }
             hg_bar[1] = elastic_widget
@@ -581,7 +835,11 @@ end
 -- _buildRightColumn(book, regions, state, dimen) — builds the OverlapGroup
 -- that lives to the right of the cover. Both _renderFull and the live
 -- preview path call this so renders stay structurally identical.
+-- _buildRightColumn(...) -> the column widget.
 function HeroCard:_buildRightColumn(book, regions, state, dimen)
+    -- Every text block built below picks its widget through textBoxClass().
+    _over_ground = self.has_wallpaper and true or false
+    _setStarRuns(book)
     local right_w = dimen.w
     local cover_h = dimen.h
 
@@ -594,7 +852,18 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
     -- scope the e-ink refresh footprint on minute-tick / frontlight /
     -- charging / wifi events to just this strip.
     self._status_strip_widgets = nil
-    if not regions.status.disabled then
+    local job_row = HeroCard.buildJobRow(regions.status, right_w)
+    if job_row then
+        local hairline_widget = LineWidget:new{
+            dimen      = Geom:new{ w = right_w, h = Size.line.medium },
+            background = Blitbuffer.gray(0.4),
+        }
+        local gap_widget = VerticalSpan:new{ width = Space.padding.default }
+        right_top[#right_top + 1] = job_row
+        right_top[#right_top + 1] = hairline_widget
+        right_top[#right_top + 1] = gap_widget
+        self._status_strip_widgets = { job_row, hairline_widget, gap_widget }
+    elseif not regions.status.disabled then
         local status_text = Tokens.expand(regions.status.template, book, state)
         status_text = stripStyleTags(status_text)
         if not Tokens.isEmpty(status_text) then
@@ -603,7 +872,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                 dimen      = Geom:new{ w = right_w, h = Size.line.medium },
                 background = Blitbuffer.gray(0.4),
             }
-            local gap_widget = VerticalSpan:new{ width = Size.padding.default }
+            local gap_widget = VerticalSpan:new{ width = Space.padding.default }
             right_top[#right_top + 1] = status_widget
             right_top[#right_top + 1] = hairline_widget
             right_top[#right_top + 1] = gap_widget
@@ -654,11 +923,27 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
         if hardcover_mode and rating == nil then
             hardcover_mode = false
         end
+        -- A registered source's book that is not on the device (a MangaDex
+        -- chapter not downloaded): there is no file to keep the reader's own
+        -- rating in, so no tappable stars. A rating the source gives
+        -- (community_rating, out of five) shows instead, display-only, the
+        -- same way the Hardcover one does.
+        local Sources = package.loaded["lib/bookshelf_sources"]
+        local source_remote = type(book.filepath) == "string" and Sources and Sources.isRemotePath
+            and Sources.isRemotePath(book.filepath) or false
+        local community = not hardcover_mode and HeroCard.communityRating(book, source_remote) or nil
+        if community then
+            hardcover_mode = true
+            rating = community
+        end
         -- Tappable local rating only when the Rating region is enabled. When
         -- it's disabled the user has opted out of hero stars entirely, so we
         -- must NOT fall back to it -- only Hardcover community stars (above)
         -- may still show.
+        -- And only on the books the row's own choice names (issue 484): all of
+        -- them, rated and finished ones, or rated ones only.
         local show_interactive = (not regions.rating.disabled) and self.on_rating_change ~= nil
+            and Regions.ratingShown(regions.rating.show, book) and not source_remote
         if not hardcover_mode and show_interactive then
             rating = tonumber(book.rating) or 0
         end
@@ -666,18 +951,25 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
             local star_size = regions.rating.font_size or 16
             local face      = fontFace(nil, hardcover_mode and star_size
                 or math.floor(star_size * 1.25 + 0.5))
-            local gap       = Screen:scaleBySize(4)
+            local gap       = Space.px(4)
             local row       = HorizontalGroup:new{ align = "center" }
             local hero_self = self
+            -- The reader's star colour (issue 594), for filled and empty stars
+            -- alike; unset, the text ink as before.
+            local star_ink = StarRuns.ink()
+            if type(star_ink) == "nil" then star_ink = _ink() end
             for i = 1, 5 do
                 local glyph
                 if hardcover_mode then
                     -- Hardcover ratings are fractional: full / half / empty
                     -- using the Nerd Font glyph set.
-                    local whole = math.floor(rating)
+                    -- Rounded to the nearest half (Tokens.halfStars), as
+                    -- the %hardcover_stars token is.
+                    local halves = Tokens.halfStars(rating) or 0
+                    local whole = math.floor(halves)
                     if i <= whole then
                         glyph = HC_STAR
-                    elseif i == whole + 1 and rating - whole >= 0.5 then
+                    elseif i == whole + 1 and halves - whole >= 0.5 then
                         glyph = HC_HALF_STAR
                     else
                         glyph = HC_EMPTY_STAR
@@ -691,6 +983,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                     text = glyph,
                     face = face,
                     bold = true,
+                    fgcolor = star_ink,
                 }
                 local sz = tw:getSize()
                 if hardcover_mode or not self.on_rating_change then
@@ -730,6 +1023,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                         text = string.format("%d reviews", reviews_count),
                         face = fontFace(nil, math.max(10, math.floor(star_size * 0.65 + 0.5))),
                         bold = true,
+                        fgcolor = _ink(),
                     }
                 end
                 if self.on_hardcover_reviews_tap then
@@ -805,9 +1099,8 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                 return (f.size or 14) * 1.35
             end
             local reserve = regionLineH(regions.author)
-                + regionLineH(regions.metadata) + Size.padding.default * 2
-            local max_title_h = math.max(math.floor(title_lh),
-                cover_h - top_used - reserve)
+                + regionLineH(regions.metadata) + Space.padding.default * 2
+            local max_title_h = titleCapH(title_lh, cover_h, top_used, reserve)
             right_top[#right_top + 1] =
                 buildLine(title_text, regions.title, right_w, book, max_title_h)
         end
@@ -841,7 +1134,9 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
     -- text.
     local tags_n = 0  -- right_bottom elements the tags block contributes (for progressive-hide)
     if regions.tags and not regions.tags.disabled and self.tags_builder then
-        local ok, widget = pcall(self.tags_builder, book)
+        -- What the cover column gave up (a narrowed true-aspect cover, a
+        -- small patch placeholder) widens the pill row with the text.
+        local ok, widget = pcall(self.tags_builder, book, self._cover_shrink or 0)
         if ok and widget then
             local sz = widget:getSize()
             if sz and sz.h and sz.h > 0 then
@@ -863,7 +1158,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                 -- A little extra breathing room than the usual default gap so
                 -- the pills don't crowd the progress line below them.
                 right_bottom[#right_bottom + 1] = VerticalSpan:new{
-                    width = Size.padding.default + Screen:scaleBySize(4),
+                    width = Space.padding.default + Space.px(4),
                 }
                 tags_n = 2  -- the AlignContainer + the gap span above
             end
@@ -882,9 +1177,20 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
     -- opened book renders as a floating "Reading" word with dead space
     -- to its right instead of collapsing.
     if not regions.progress.disabled then
-        local progress_text = Tokens.expand(regions.progress.template, book, state)
+        -- An online book with no progress to show (Sources.noPosition: an
+        -- OPDS entry or a MangaDex volume not downloaded, at 0 or unknown)
+        -- expands as one with no percentage, so its line collapses and the
+        -- space goes to the description and pills rather than to a 0% bar.
+        local pbook = book
+        local Srcs = package.loaded["lib/bookshelf_sources"]
+        if book and book.book_pct and Srcs and Srcs.noPosition and Srcs.noPosition(book) then
+            pbook = {}
+            for k, v in pairs(book) do pbook[k] = v end
+            pbook.book_pct, pbook.percent_finished = nil, nil
+        end
+        local progress_text = Tokens.expand(regions.progress.template, pbook, state)
         progress_text = stripStyleTags(progress_text)
-        if not (book and book.book_pct) then
+        if not (pbook and pbook.book_pct) then
             -- THE MODIFIER COMES OFF WITH THE TOKEN. This stripped a bare
             -- "%bar" and left "{rel}" standing as literal text in the hero --
             -- reported against an OPDS preview, which is the reliable way to
@@ -903,7 +1209,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                 :gsub("%%spacer", "")
         end
         if not Tokens.isEmpty(progress_text) then
-            right_bottom[#right_bottom + 1] = buildLine(progress_text, regions.progress, right_w, book)
+            right_bottom[#right_bottom + 1] = buildLine(progress_text, regions.progress, right_w, pbook)
         end
     end
 
@@ -917,7 +1223,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
     -- other. Title/author/metadata are kept; the description, added next,
     -- budgets itself against whatever bottom block survives.
     do
-        local breath = Size.padding.default
+        local breath = Space.padding.default
         -- Sum child heights directly rather than calling the GROUP's getSize():
         -- the group caches per-child paint offsets on getSize(), and the
         -- description is appended to right_top AFTER this, so a premature group
@@ -947,9 +1253,11 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
     end
 
     -- Description (fills the slack between right_top and right_bottom)
-    local desc_text = ""
+    local desc_text, desc_quote = "", false
     if not regions.description.disabled then
         desc_text = Tokens.expand(regions.description.template, book, state)
+        desc_quote = HeroCard.quoteShown(regions.description.template, desc_text, book,
+            regions.description.template:find("%%description") and Tokens.expand("%description", book, state) or nil)
         desc_text = stripStyleTags(desc_text)
         -- Normalize line endings, then clamp any run of newlines mixed
         -- with whitespace-only lines down to a clean \n\n paragraph break.
@@ -964,14 +1272,14 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
         desc_text = desc_text:match("^%s*(.-)%s*$") or desc_text
     end
     if not Tokens.isEmpty(desc_text) then
-        right_top[#right_top + 1] = VerticalSpan:new{ width = Size.padding.default }
+        right_top[#right_top + 1] = VerticalSpan:new{ width = Space.padding.default }
         local top_used = 0
         for i = 1, #right_top do
             local g = right_top[i]:getSize()
             top_used = top_used + (g and g.h or 0)
         end
         local bottom_h = right_bottom:getSize().h
-        local breath   = Size.padding.default
+        local breath   = Space.padding.default
         local available = cover_h - top_used - bottom_h - breath
         local desc_face  = regionFace(regions.description)
         -- The gate is ONE LINE of the description's own face, not a fixed
@@ -982,7 +1290,14 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
         -- should mean down to the last line that fits.
         if available >= math.ceil(desc_face.size * 1.3) then
             local desc_bold  = regions.description.bold or false
-            local desc_align = regions.description.alignment or "left"
+            -- "justify" is an alignment state for the editor and the stored
+            -- region, not a TextBoxWidget alignment value. Translate it here:
+            -- justified text is laid out from the start edge (left in LTR,
+            -- right in RTL -- TextBoxWidget mirrors "left" when the paragraph
+            -- is RTL because alignment_strict is false).
+            local desc_alignment = regions.description.alignment or "left"
+            local desc_justified = desc_alignment == "justify"
+            local desc_align     = desc_justified and "left" or desc_alignment
             -- ~40% of body font size — enough to mark a paragraph onset
             -- without eating a full empty line (which would be 1.3× the
             -- font size and cost too much of the limited slot).
@@ -997,6 +1312,10 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
 
             local desc_group = VerticalGroup:new{ align = "left" }
             local total_h = 0
+            -- Whether the area shows less than its whole text: a paragraph
+            -- left out, or one ending in an ellipsis (issue 599).
+            local shown = 0
+            local cut = false
             for i, ptext in ipairs(paragraphs) do
                 local gap = (i > 1) and para_gap or 0
                 if total_h + gap >= available then break end
@@ -1007,13 +1326,19 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                         VerticalSpan:new{ width = gap }
                     total_h = total_h + gap
                 end
-                local pwid = TextBoxWidget:new{
+                -- A star row the template put in the description takes
+                -- the star colour where it lands (RunTextBox).
+                local pruns = _runsIn(ptext)
+                local pwid = (pruns and RunTextBox or textBoxClass()):new{
+                    runs                          = pruns,
                     text                          = ptext,
                     face                          = desc_face,
                     bold                          = desc_bold,
+                    fgcolor                       = _ink(),
                     width                         = right_w,
                     height                        = rem,
                     alignment                     = desc_align,
+                    justified                     = desc_justified,
                     height_overflow_show_ellipsis = true,
                     -- height_adjust shrinks the widget to the natural
                     -- text_height when the content is shorter than the
@@ -1027,7 +1352,10 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                 }
                 desc_group[#desc_group + 1] = pwid
                 total_h = total_h + pwid:getSize().h
+                shown = i
+                if pwid.line_with_ellipsis then cut = true end
             end
+            if shown < #paragraphs then cut = true end
             if #desc_group > 0 then
                 -- Tappable wrapper: tapping the description opens the
                 -- full text in a scrollable viewer. Useful when the
@@ -1037,8 +1365,12 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
                 if self.on_description_tap then
                     local DescTap = InputContainer:extend{}
                     local hero    = self
+                    -- What the area shows, for the tap: a highlight (%quote)
+                    -- opens in full, with where it is (issue 599); anything
+                    -- else, the book's details as before.
+                    local info = { quote = desc_quote, cut = cut }
                     function DescTap:onTap()
-                        hero.on_description_tap(hero.book)
+                        hero.on_description_tap(hero.book, info)
                         return true
                     end
                     local desc_size = desc_group:getSize()
@@ -1080,7 +1412,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
     -- through. The earlier paper-white wipe was intended to prevent ghosting
     -- when a region's text re-wraps between renders, but ghosting hasn't been
     -- observed in practice and the white wipe clashes with applied themes.
-    return FrameContainer:new{
+    local column = FrameContainer:new{
         bordersize = 0,
         padding    = 0,
         width      = rd.w,
@@ -1091,6 +1423,7 @@ function HeroCard:_buildRightColumn(book, regions, state, dimen)
             BottomContainer:new{ dimen = rd, right_bottom },
         },
     }
+    return column
 end
 
 function HeroCard:_renderFull()
@@ -1105,13 +1438,22 @@ function HeroCard:_renderFull()
     -- outside, so the top and left edges of the selection border got
     -- clipped (reporter on the test branch).
     --
-    -- Reserve the SHADOW_OFFSET on top + left by wrapping the
+    -- Reserve the SHADOW_OFFSET on ALL FOUR sides by wrapping the
     -- SpineWidget in a FrameContainer that pushes the cover down-right
-    -- by SHADOW_OFFSET. The BorderOverlay's outward paint then lands
-    -- inside the wrapper's bounds. Shrink the SpineWidget by
-    -- SHADOW_OFFSET in each dimension so the outer cover footprint
-    -- stays unchanged (the hero layout was sized for cover_w x cover_h).
-    local SHADOW_OFFSET = Screen:scaleBySize(4)
+    -- by SHADOW_OFFSET and shrinking it by TWICE that in each dimension.
+    -- The outer cover footprint stays unchanged either way (the hero layout
+    -- was sized for cover_w x cover_h).
+    --
+    -- It reserved top and left ONLY, which fixed the two edges that were
+    -- reported and left the other two clipped: shrinking by one offset while
+    -- pushing by one puts the spine's right and bottom edges exactly on the
+    -- wrapper's, so the ring's outward paint had nowhere to land. The border
+    -- ran round the top, left and part of the sides, and stopped at the bottom
+    -- edge. Costs the cover another SHADOW_OFFSET in each dimension, which is
+    -- the price of a ring that closes.
+    -- Space: a drop shadow should not grow with a DPI override. Mirrors
+    -- bookshelf_spine_widget's SHADOW_OFFSET.
+    local SHADOW_OFFSET = Space.px(4)
 
     -- True-aspect: render the hero cover at the book's OWN aspect, TOP-anchored
     -- within the fixed-height region, WITHOUT shrinking ordinary covers.
@@ -1122,8 +1464,15 @@ function HeroCard:_renderFull()
     --     so it (and only it) is narrowed just enough to fit the height,
     --     undistorted. Ordinary 2:3 covers stay full-size, matching the shelf.
     -- Off = the historical full-height 2:3 box.
-    local sw_w = self.cover_w - SHADOW_OFFSET
-    local sw_h = cover_h - SHADOW_OFFSET
+    local sw_w = self.cover_w - 2 * SHADOW_OFFSET
+    local sw_h = cover_h - 2 * SHADOW_OFFSET
+    -- Register the hero region's height with the hero tier, so shelf tiles
+    -- know what height to stash pre-decoded copies at (first-preview warm).
+    -- The pre-true-aspect region height, deliberately: it's layout-stable,
+    -- while the true-aspect box varies per book.
+    pcall(function()
+        require("lib/bookshelf_hero_tier").target_h = sw_h
+    end)
     if BookshelfSettings.isTrue("true_cover_aspect") then
         local fit_h = SpineWidget.trueAspectBoxHeight(sw_w, self.book)
         if fit_h <= sw_h then
@@ -1132,37 +1481,59 @@ function HeroCard:_renderFull()
             sw_w = SpineWidget.trueAspectBoxWidth(sw_h, self.book)  -- too tall: narrow to fit height
         end
     end
-    -- Cover footprint width (SpineWidget + the SHADOW_OFFSET left padding of its
-    -- wrapper). When true-aspect narrows a tall cover this shrinks, so recompute
-    -- the right column from it rather than the full reserved cover_w -- the text
-    -- gains the freed width instead of a gap (and right_w only ever grows, so
-    -- the #87 max_width<=0 guard is never at risk).
-    local cover_footprint_w = sw_w + SHADOW_OFFSET
+    -- Cover footprint width (SpineWidget + the SHADOW_OFFSET reserved on BOTH
+    -- sides by its wrapper). When true-aspect narrows a tall cover this
+    -- shrinks, so recompute the right column from it rather than the full
+    -- reserved cover_w -- the text gains the freed width instead of a gap (and
+    -- right_w only ever grows, so the #87 max_width<=0 guard is never at risk).
 
-    local cover = SpineWidget:new{
-        book        = self.book,
-        width       = sw_w,
-        height      = sw_h,
-        on_tap      = self.on_tap,
-        on_hold     = self.on_hold,
-        on_double_tap = self.on_double_tap,
-        is_selected      = self.is_selected,
-        is_bulk_selected = self.is_bulk_selected,
-        suppress_favorite_badge = true,
-        -- Cache the scaled hero cover in ScaledCoverCache (issue #103).
-        -- Previously skipped to avoid pinning one oversized entry, but the
-        -- cost of NOT caching is far worse: the hero is rebuilt on every
-        -- show / chip-switch / book-close, and each rebuild re-acquires the
-        -- source cover via a BIM getBookInfo read. On Kobo the bookinfo_cache
-        -- is non-WAL, so that SELECT blocks on any concurrent cover-extraction
-        -- writer (coverbrowser, our own kickoff, the stale-sweep) for up to
-        -- BIM's 5s busy_timeout -- producing the multi-second hero stalls in
-        -- the report. Caching lets repeat renders paint from the in-memory
-        -- scaled bb (paired with _buildHero's record memo, which skips the
-        -- read entirely). One hero-sized entry is bounded by the cache's byte
-        -- budget and evicted LRU like any other, so the displacement worry
-        -- is negligible against eliminating the per-cycle blocking read.
-    }
+    local _perf_cover_t0 = _gettime()
+    local function buildCover()
+        return SpineWidget:new{
+            book        = self.book,
+            width       = sw_w,
+            height      = sw_h,
+            on_tap      = self.on_tap,
+            on_hold     = self.on_hold,
+            on_double_tap = self.on_double_tap,
+            is_selected      = self.is_selected,
+            is_bulk_selected = self.is_bulk_selected,
+            suppress_favorite_badge = true,
+            -- Tells a patch's placeholder it is in the top panel (ctx.panel).
+            panel_placeholder = true,
+            -- Cache the scaled hero cover in ScaledCoverCache (issue #103).
+            -- Previously skipped to avoid pinning one oversized entry, but the
+            -- cost of NOT caching is far worse: the hero is rebuilt on every
+            -- show / chip-switch / book-close, and each rebuild re-acquires the
+            -- source cover via a BIM getBookInfo read. On Kobo the bookinfo_cache
+            -- is non-WAL, so that SELECT blocks on any concurrent cover-extraction
+            -- writer (coverbrowser, our own kickoff, the stale-sweep) for up to
+            -- BIM's 5s busy_timeout -- producing the multi-second hero stalls in
+            -- the report. Caching lets repeat renders paint from the in-memory
+            -- scaled bb (paired with _buildHero's record memo, which skips the
+            -- read entirely). One hero-sized entry is bounded by the cache's byte
+            -- budget and evicted LRU like any other, so the displacement worry
+            -- is negligible against eliminating the per-cycle blocking read.
+        }
+    end
+    local cover = buildCover()
+    -- A patch's unframed placeholder (lib/bookshelf_placeholders.lua) smaller
+    -- than the slot: the slot shrinks to it, top-anchored like a true-aspect
+    -- cover, and the text column takes the width it leaves (PR 515: a small
+    -- symbols panel sat alone in a full cover column).
+    local ps, offer = cover._placeholder_size, cover._placeholder_offer
+    if cover._unframed_placeholder and ps and offer
+            and (ps.w < offer.w or ps.h < offer.h) then
+        sw_w = math.max(1, sw_w - math.max(0, offer.w - ps.w))
+        sw_h = math.max(1, sw_h - math.max(0, offer.h - ps.h))
+        pcall(function() cover:free() end)
+        cover = buildCover()
+    end
+    self._cover_shrink = math.max(0, (self.cover_w - 2 * SHADOW_OFFSET) - sw_w)
+    -- Kept for the spine shelf's opening feedback: a book opened from a
+    -- bare spine flexes the HERO cover (the legible copy of the artwork)
+    -- when the hero is showing it -- see _paintSpineOpeningEffect.
+    self._cover_spine = cover
     local cover_widget = FrameContainer:new{
         bordersize   = 0,
         padding      = 0,
@@ -1170,18 +1541,34 @@ function HeroCard:_renderFull()
         padding_left = SHADOW_OFFSET,
         cover,
     }
+    local _perf_cover_ms = (_gettime() - _perf_cover_t0) * 1000
 
-    local text_padding = self.pad or Size.padding.fullscreen
+    local text_padding = self.pad or Space.padding.fullscreen
     -- #87 belt-and-braces: floor at 1 so a too-wide cover (from any caller)
     -- can never hand the right-column TextWidgets a max_width <= 0, which
     -- aborts makeLine natively. The real fix caps cover_w upstream in
     -- bookshelf_widget._rebuild; this just guarantees the abort is impossible.
-    local right_w = math.max(1, self.width - cover_footprint_w - text_padding)
+    --
+    -- The cover frame below is sw_w plus ONE shadow offset (it pads left and
+    -- top; the shadow on the right sits in text_padding). Sizing the column
+    -- as if it were two offsets wide left it one offset short of the
+    -- content edge, where the chip bar, the expanded strip and the
+    -- full-screen status line all end (maintainer, 2026-10-04).
+    local right_w = math.max(1, self.width - (sw_w + SHADOW_OFFSET) - text_padding)
 
     local regions = Regions.read()
+    local _perf_right_t0 = _gettime()
     local right = self:_buildRightColumn(
         self.book, regions, self.device_state,
         Geom:new{ w = right_w, h = cover_h })
+    -- The hero dominates every in-session interaction (70-256ms on the fast
+    -- tap path against 12-46ms of shelf repaint), and the caller's `card=`
+    -- phase lumped these two together. They have completely different causes:
+    -- the cover is scaling (a Lua nearest-neighbour upscale when the cached
+    -- bitmap is smaller than the hero slot), the right column is text shaping.
+    logger.dbg(string.format(
+        "[bookshelf perf] HeroCard: cover=%.0fms right=%.0fms w=%d",
+        _perf_cover_ms, (_gettime() - _perf_right_t0) * 1000, right_w))
 
     -- Stash the outer HorizontalGroup + right slot index so the live
     -- preview path can swap [3] without rebuilding the cover.
@@ -1203,18 +1590,22 @@ end
 -- the BookshelfWidget's status-tick + state-event refreshes to scope the
 -- e-ink panel update to the strip rather than the whole right column.
 function HeroCard:getStatusStripDimen()
-    local s = self._status_strip_widgets
-    if not s or not s[1] or not s[1].dimen then return nil end
-    local status, hairline, gap = s[1], s[2], s[3]
-    local h = status.dimen.h
-    if hairline and hairline.dimen then h = h + hairline.dimen.h end
-    if gap      and gap.dimen      then h = h + gap.dimen.h      end
-    return Geom:new{
-        x = status.dimen.x,
-        y = status.dimen.y,
-        w = status.dimen.w,
-        h = h,
-    }
+    -- Measured, not read from a paint: the strip's rows need not record a
+    -- dimen, and a column swapped in without a paint (a tick held under
+    -- another window, issue 549) has none. The strip is the column's first
+    -- rows, under a TopContainer at the column's origin.
+    local s, o = self._status_strip_widgets, self._right_origin
+    if not s or not s[1] or not o or not self._right_dimen then return nil end
+    local h = 0
+    for i = 1, 3 do
+        local wdg = s[i]
+        if wdg and wdg.getSize then
+            local ok, sz = pcall(wdg.getSize, wdg)
+            if ok and sz and sz.h then h = h + sz.h end
+        end
+    end
+    if h <= 0 then return nil end
+    return Geom:new{ x = o.x, y = o.y, w = self._right_dimen.w, h = h }
 end
 
 -- replaceRightColumn(regions, book, state, region_hint)
@@ -1235,6 +1626,13 @@ end
 --   whose dimens aren't set yet.
 function HeroCard:replaceRightColumn(regions, book, state, region_hint)
     if not self._right_holder or not self._right_dimen then return false end
+    -- The column's screen origin, from its last paint. A slot replaced in a
+    -- HorizontalGroup does not move, so it stands for the new column too,
+    -- which may not be painted before the next swap.
+    local painted = self._right_holder[self._right_slot]
+    if painted and painted.dimen and painted.dimen.x then
+        self._right_origin = { x = painted.dimen.x, y = painted.dimen.y }
+    end
     local refresh_rect
     if region_hint == "status" then
         refresh_rect = self:getStatusStripDimen()
@@ -1245,17 +1643,17 @@ function HeroCard:replaceRightColumn(regions, book, state, region_hint)
     self._right_holder[self._right_slot] = fresh
     if self._right_holder.resetLayout then self._right_holder:resetLayout() end
     -- Fallback when the status-strip rect wasn't applicable: refresh
-    -- the FULL right column. We take the painted screen rect from the
-    -- old column for the x/y origin (HorizontalGroup's layout doesn't
-    -- shift on slot replacement, so the new column paints there too)
-    -- but expand w/h to the full right-column bound (self._right_dimen)
+    -- the FULL right column. We take the column's remembered origin
+    -- (HorizontalGroup's layout doesn't shift on slot replacement, so
+    -- the new column paints there too) and the full right-column bound
+    -- (self._right_dimen) for w/h
     -- to avoid tearing when the new column is taller than the old one
     -- — e.g. font-size edits that grow widget heights would otherwise
     -- leave the bottom strip un-refreshed.
-    if not refresh_rect and old and old.dimen and self._right_dimen then
+    if not refresh_rect and self._right_origin then
         refresh_rect = Geom:new{
-            x = old.dimen.x,
-            y = old.dimen.y,
+            x = self._right_origin.x,
+            y = self._right_origin.y,
             w = self._right_dimen.w,
             h = self._right_dimen.h,
         }

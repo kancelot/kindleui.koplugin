@@ -57,6 +57,7 @@ package.loaded["lib/bookshelf_spine_widget"] = {
     shadowGray    = function() return color8(0x80) end,
     -- outer, inner: the placeholder card's bands, mode-aware in the real one.
     fallbackBgs   = function() return color8(0xEB), color8(0xFF) end,
+    shadowGray    = function() return color8(0x26) end,
 }
 package.loaded["lib/bookshelf_cover_progress"] = {
     resolvedColors = function() return { border = color8(0x00) } end,
@@ -441,6 +442,257 @@ eq(SD.gradientColorAt({ A, B }, -0.5).r, 40,  "below the run clamps to the first
 eq(SD.gradientColorAt({ A, B }, 1.5).r,  200, "above the run clamps to the last stop")
 eq(SD.gradientColorAt({}, 0.5),  nil, "no stops, no colour")
 eq(SD.gradientColorAt(nil, 0.5), nil, "no list, no colour")
+
+-- ── the pile's corners follow the cover's ───────────────────────────────────
+-- The pile sits directly under the front cover and shares its outline down the
+-- right and bottom edges, so rounded layers behind a square cover read as a
+-- misprint. Driven through a real paint, recording the radius of every rounded
+-- rect and border the pile draws.
+
+local function paintRadii()
+    local radii = {}
+    local fake_bb = {
+        paintRoundedRect = function(_self, _x, _y, _w, _h, _c, radius)
+            radii[#radii + 1] = radius
+        end,
+        paintBorder = function(_self, _x, _y, _w, _h, _t, _c, radius)
+            radii[#radii + 1] = radius
+        end,
+    }
+    local pile = SD.pileWidget(100, 200, 4)
+    ok(pile ~= nil, "no pile to paint")
+    pile:paintTo(fake_bb, 0, 0)
+    ok(#radii > 0, "the pile painted nothing")
+    return radii
+end
+
+local function allAre(radii, want)
+    for _i, r in ipairs(radii) do
+        if r ~= want then return false, r end
+    end
+    return true
+end
+
+stored["cover_square_corners"] = nil
+local rounded = paintRadii()
+local ok_r, badr = allAre(rounded, 8)
+ok(ok_r, "pile should keep the card radius by default, saw " .. tostring(badr))
+
+stored["cover_square_corners"] = true
+local squared = paintRadii()
+local ok_s, bads = allAre(squared, 0)
+ok(ok_s, "pile kept rounded corners under a square cover, saw " .. tostring(bads))
+stored["cover_square_corners"] = nil
+
+-- ── #362: the pile fills its footprint whatever the shadow setting ─────────
+-- The layers are cards, so they follow SpineWidget's _cardDimensions: with
+-- shadows off there is nothing to reserve for and a layer takes its whole
+-- footprint. Keeping the reservation shrank every layer by SHADOW_OFFSET while
+-- the front cover grew to fill its slot, so the two stopped meeting and bare
+-- page showed through at the bottom-right corner -- reported as a white corner
+-- on a stack tile with "no cover drop shadow" on.
+local function paintCalls()
+    local calls = { rects = {}, borders = {} }
+    local fake_bb = {
+        paintRoundedRect = function(_s, x, y, w, h, _c, radius)
+            calls.rects[#calls.rects + 1] = { x = x, y = y, w = w, h = h, radius = radius }
+        end,
+        paintBorder = function(_s, x, y, w, h, _t, _c, radius, aa)
+            calls.borders[#calls.borders + 1] = { x = x, y = y, w = w, h = h,
+                                                  radius = radius, aa = aa }
+        end,
+    }
+    local pile = SD.pileWidget(100, 200, 4)
+    ok(pile ~= nil, "no pile to paint")
+    pile:paintTo(fake_bb, 0, 0)
+    return calls
+end
+
+local function extent(calls)
+    local mx, my = 0, 0
+    for _i, r in ipairs(calls.rects) do
+        if r.x + r.w > mx then mx = r.x + r.w end
+        if r.y + r.h > my then my = r.y + r.h end
+    end
+    return mx, my
+end
+
+stored["cover_no_shadow"] = nil
+local with_shadow = paintCalls()
+local wsx, wsy = extent(with_shadow)
+eq(wsx, 100, "with shadows the pile must still reach its full width")
+eq(wsy, 200, "with shadows the pile must still reach its full height")
+
+stored["cover_no_shadow"] = true
+local no_shadow = paintCalls()
+local nsx, nsy = extent(no_shadow)
+-- THE BUG: the layers stopped a SHADOW_OFFSET short here, so the last pixels
+-- of the tile were never painted and the page showed through.
+eq(nsx, 100, "with shadows OFF the pile must still reach its full width")
+eq(nsy, 200, "with shadows OFF the pile must still reach its full height")
+
+-- And the shading STAYS. "No cover drop shadow" is about the shadow a cover
+-- casts onto the page; the greys between these layers are what separates one
+-- book edge from the next, and without them the tile is outlines with page
+-- white between -- a stack of blank sheets rather than books. So the pile
+-- paints exactly the same thing either way.
+eq(#no_shadow.rects, #with_shadow.rects,
+   "the pile must keep its shading with shadows off, saw " .. #no_shadow.rects
+   .. " vs " .. #with_shadow.rects)
+eq(#no_shadow.rects, 2 * #no_shadow.borders,
+   "each layer is a shadow plus a body, and one border")
+
+-- The corner arc is NOT anti-aliased: it blends against whatever is already
+-- in the buffer, and behind the outermost layer that is bare page, so an
+-- anti-aliased arc left near-white pixels that read as a chipped corner.
+for _i, b in ipairs(no_shadow.borders) do
+    eq(b.aa, false, "the pile's border arc must not be anti-aliased")
+end
+stored["cover_no_shadow"] = nil
+
+-- The assertions below were written for a runner; this file is a flat
+-- script, so they run inline. eq() here supplies a label when one is missing.
+do
+    local eq0 = eq
+    local function eq(got, want, label) eq0(got, want, label or "(stack display assertion)") end
+-- ── which tiles print a name below themselves ──────────────────────────────
+    -- The shelf reserves a label strip under every tile whenever labels are on;
+    -- a chip whose tiles ALL carry their name inside (divider/text folders) would
+    -- show a blank strip under every row. The widget asks this before it budgets
+    -- the strip: any tile on the chip that would print below?
+    do -- a book prints its label below; a divider folder does not
+        eq(SD.itemDrawsExternalLabel({ filepath = "/a.epub", title = "A" }, SD.DIVIDER), true)
+        eq(SD.itemDrawsExternalLabel({ kind = "folder", label = "Discworld" }, SD.DIVIDER), false)
+        eq(SD.itemDrawsExternalLabel({ kind = "folder", label = "Discworld" }, SD.TEXT), false)
+        eq(SD.itemDrawsExternalLabel({ kind = "folder", label = "Discworld" }, SD.STACK), true)
+        eq(SD.itemDrawsExternalLabel({ kind = "folder", label = "Discworld" }, SD.COLLAGE), true)
+        eq(SD.itemDrawsExternalLabel({ kind = "folder", label = "" }, SD.STACK), false, "no name, nothing to print")
+        eq(SD.itemDrawsExternalLabel({ kind = "opds_nav", label = "More" }, SD.STACK), false, "a nav tile is a Text tile")
+        eq(SD.itemDrawsExternalLabel(nil, SD.STACK), false)
+    end
+    
+    do -- anyExternalLabel: a chip of divider folders reserves no strip; one book does
+        stored["folder_display"] = nil
+        local folders = { { kind = "folder", label = "A" }, { kind = "folder", label = "B" } }
+        eq(SD.anyExternalLabel(folders, SD.DIVIDER), false)
+        eq(SD.anyExternalLabel(folders, SD.STACK), true, "stack folders print their name below")
+        local mixed = { { kind = "folder", label = "A" }, { filepath = "/b.epub" } }
+        eq(SD.anyExternalLabel(mixed, SD.DIVIDER), true)
+        eq(SD.anyExternalLabel({}, SD.DIVIDER), false)
+        eq(SD.anyExternalLabel(nil, SD.DIVIDER), false)
+        -- A page's item list has holes for empty slots, and the fetch result
+        -- carries a stray flag field: neither may stop the scan early.
+        local holed = { nil, nil, { filepath = "/c.epub" } }
+        holed.opds_open_ended = true
+        eq(SD.anyExternalLabel(holed, SD.DIVIDER), true)
+    end
+    
+    do -- anyExternalLabel resolves a chip override the way the row builder does
+        -- The second argument is the raw chip value (or nil), resolved through
+        -- resolve() so unset means the shipped default, exactly as ShelfRow does.
+        stored["folder_display"] = nil
+        local folders = { { kind = "folder", label = "A" } }
+        eq(SD.anyExternalLabel(folders, nil), SD.needsExternalLabel(SD.resolve(nil)))
+        eq(SD.anyExternalLabel(folders, "stack"), true)
+    end
+
+    -- ── Show text below groups (issue 486) ────────────────────────────────────
+    do -- a tile that names itself frees the line for the groups' text
+        local s = { series_name = "Discworld", stack_author = "Terry Pratchett", books = {} }
+        local txt, own = SD.groupLabel(SD.DIVIDER, s, s.series_name, "author")
+        eq(txt, "Terry Pratchett", "divider + Author: the reporter's case")
+        eq(own, true, "the author is group text, in the groups' face")
+        eq(SD.groupLabel(SD.RIBBON, s, s.series_name, "author"), "Terry Pratchett")
+        eq(SD.groupLabel(SD.TEXT, s, s.series_name, "author"), "Terry Pratchett")
+        eq(SD.groupLabel(SD.DIVIDER, s, s.series_name, "author", function(a) return "Pratchett, Terry" end),
+            "Pratchett, Terry", "the book labels' author formatting applies")
+    end
+    do -- a tile that does not name itself keeps the line for its name
+        local s = { series_name = "Discworld", stack_author = "Terry Pratchett", books = {} }
+        for _i, m in ipairs({ SD.STACK, SD.COLLAGE, SD.NONE }) do
+            local txt, own = SD.groupLabel(m, s, s.series_name, "author")
+            eq(txt, "Discworld", m .. ": the name keeps the line")
+            eq(own, false, m .. ": the name is not group text")
+        end
+    end
+    do -- None (the default) is exactly today: names only where the style needs them
+        local s = { series_name = "Discworld", stack_author = "Terry Pratchett", books = {} }
+        eq(SD.groupLabel(SD.DIVIDER, s, s.series_name, nil), nil)
+        eq(SD.groupLabel(SD.STACK, s, s.series_name, nil), "Discworld")
+        for _i, m in ipairs({ SD.DIVIDER, SD.RIBBON, SD.STACK, SD.COLLAGE, SD.TEXT, SD.NONE }) do
+            eq(SD.groupLabel(m, s, s.series_name, nil), SD.externalLabel(m, s.series_name),
+                m .. ": None must match the old externalLabel")
+        end
+    end
+    do -- Author: only where there is an author that is not already the name
+        eq(SD.groupLabel(SD.DIVIDER, { kind = "author", series_name = "Ann Leckie",
+            stack_author = "Ann Leckie" }, "Ann Leckie", "author"), nil, "an author stack IS its author")
+        eq(SD.groupLabel(SD.DIVIDER, { kind = "genre", series_name = "Horror" }, "Horror", "author"), nil)
+        eq(SD.groupLabel(SD.DIVIDER, { kind = "folder", label = "Books" }, "Books", "author"), nil)
+        eq(SD.groupLabel(SD.DIVIDER, { series_name = "X", books = {} }, "X", "author"), nil, "no member author")
+        eq(SD.groupLabel(SD.DIVIDER, { series_name = "X", stack_author = "", books = {} }, "X", "author"), nil)
+        eq(SD.groupLabel(SD.DIVIDER, nil, nil, "author"), nil)
+    end
+    do -- 5.4's Custom is gone: it prints nothing (CoverLabel.groupMode reads it as Author)
+        eq(SD.groupLabel(SD.DIVIDER, { kind = "genre", series_name = "Horror" }, "Horror", "custom"), nil)
+    end
+    do -- the strip budget follows: unchanged by default, groups can need it alone
+        local divider_series = { { series_name = "S", stack_author = "A", books = {} } }
+        local divider_genre  = { { kind = "genre", series_name = "G", label = "G" } }
+        eq(SD.anyExternalLabel(divider_series, SD.DIVIDER), true, "a Series shelf keeps its strip, as before")
+        eq(SD.anyExternalLabel(divider_genre, SD.DIVIDER), false, "unchanged: a divider genre prints nothing")
+        eq(SD.anyExternalLabel(divider_genre, SD.DIVIDER, { groups = "author" }), false, "no author to print")
+        local none = { books = false }
+        eq(SD.anyExternalLabel(divider_series, SD.DIVIDER, none), false, "books None, groups None: no strip")
+        eq(SD.anyExternalLabel(divider_series, SD.DIVIDER, { books = false, groups = "author" }), true,
+            "books None, groups Author: the strip is the series author's")
+        eq(SD.anyExternalLabel({ { filepath = "/a.epub" } }, SD.DIVIDER, { books = false, groups = "author" }), false,
+            "a book prints nothing on None")
+        eq(SD.anyExternalLabel({ { series_name = "S", books = {} } }, SD.STACK, none), true,
+            "a stack-style series still prints its name")
+    end
+    
+    
+    -- ── the layer body is never seen, except through a seam ────────────────────
+    do -- a layer's body takes the colour of the shadow that will cover it
+        -- A layer is a page-white card behind the card in front of it, and on
+        -- the shelf its body is entirely covered: by that card, and by that
+        -- card's shadow, whose straight edges land exactly on the layer's border.
+        -- At the bottom-right corner the shadow's arc and the border's inner arc
+        -- are drawn about different centres and part by under a pixel, and the
+        -- white body shows through as a one-pixel crescent, on every layer
+        -- (maintainer: "bright pixels in the bottom right corner of its stack
+        -- shadow", dark theme). The body is never legitimately visible, so it is
+        -- painted in the colour that covers it: the front cover's shadow grey for
+        -- layer 1, the pile shadow of the layer above for the rest. The border
+        -- keeps blending against page white, so nothing visible changes but the
+        -- seam.
+        stored["group_display_default"] = nil
+        local calls = {}
+        local bb = {
+            paintRoundedRect = function(_s, x, y, w, h, c, r) calls[#calls + 1] = { kind = "rr", c = c } end,
+            paintBorder      = function(_s, x, y, w, h, t, c, r) calls[#calls + 1] = { kind = "border", c = c } end,
+        }
+        local pile = SD.pileWidget(100, 200, 4)
+        ok(pile and pile.layers == 3, "three layers behind a stack of four")
+        pile:paintTo(bb, 0, 0)
+        eq(#calls, 9, "shadow, body, border per layer")
+        local shadow, body = {}, {}
+        local i = 1
+        for depth = pile.layers, 1, -1 do
+            eq(calls[i].kind, "rr"); eq(calls[i + 1].kind, "rr"); eq(calls[i + 2].kind, "border")
+            shadow[depth], body[depth] = calls[i].c, calls[i + 1].c
+            i = i + 3
+        end
+        for depth = pile.layers, 2, -1 do
+            eq(body[depth].a, shadow[depth - 1].a,
+                "layer " .. depth .. " body must be the pile shadow of layer " .. (depth - 1))
+            ok(body[depth].a ~= 0xFF, "the body is no longer page white")
+        end
+        eq(body[1].a, 0x26, "layer 1 body must be the front cover's shadow grey")
+        ok(shadow[1].a ~= body[1].a, "layer 1's OWN shadow is a different grey (the fade), untouched")
+    end
+end
 
 print(string.format("stack display: %d passed, %d failed", pass, fail))
 os.exit(fail == 0 and 0 or 1)

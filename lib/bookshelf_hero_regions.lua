@@ -5,22 +5,29 @@
 
 local Regions = {}
 
-Regions.SETTINGS_KEY = "bookshelf_hero_regions"
+
+-- In bookshelf's own settings (settings/bookshelf/settings.lua) since 5.3;
+-- until then in KOReader's settings.reader.lua as "bookshelf_hero_regions".
+Regions.SETTINGS_KEY = "hero_regions"
 
 -- Render order from top to bottom. Renderer and chooser modal both use
 -- this list. Adding a region means adding it here AND adding a default.
 Regions.ORDER = { "status", "rating", "title", "author", "metadata", "description", "tags", "progress" }
 
 Regions.DEFAULTS = {
-    status = {
-        template  = "\xef\x82\xa0 %disk[if:batt]  %batt_icon%batt[/if]"
-                 .. "[if:light]  %light_icon%light_pct[/if]  %wifi_icon  %time_12h",
-        font_face = nil,
-        font_size = 14,
-        bold      = false,
-        uppercase = false,
-        alignment = "right",
-    },
+    -- Sourced from the vendored status_line module rather than written out
+    -- here, because bookends mirrors this exact region (#348) and needs the
+    -- SAME defaults: bookshelf only writes the settings key once a user edits
+    -- a region, so on a default install the mirror has nothing to read and
+    -- must fall back to precisely what this renders. One definition, both
+    -- plugins. Copied rather than aliased: this table is handed to the line
+    -- editor as its `defaults`, and a shared mutable table reaching across a
+    -- vendored boundary is a trap waiting to be sprung.
+    status = (function()
+        local out = {}
+        for k, v in pairs(require("lib/status_line").DEFAULTS) do out[k] = v end
+        return out
+    end)(),
     title = {
         template  = "%title",
         font_face = nil,
@@ -50,7 +57,7 @@ Regions.DEFAULTS = {
         alignment = "right",
     },
     author = {
-        template  = "[if:authors]%authors[else]%author[/if]",
+        template  = "%authors_short",
         font_face = nil,
         font_size = 16,
         bold      = false,
@@ -68,7 +75,7 @@ Regions.DEFAULTS = {
         disabled  = true,     -- off by default; user opts in
     },
     description = {
-        template  = "%description",
+        template  = "[if:rating]%rating \xC2\xB7 [/if]%description",
         font_face = nil,
         font_size = 14,
         bold      = false,
@@ -76,7 +83,7 @@ Regions.DEFAULTS = {
         -- no `uppercase` — would be hostile on a long blurb
     },
     progress = {
-        template   = "[if:page_num]%page_num / %page_count[else]%book_pct[/if]  %bar  [if:book_time_left]%book_time_left LEFT[/if]",
+        template   = "%book_pct  %bar  [if:book_time_left]%book_time_left[/if]",
         font_face  = nil,
         font_size  = 14,
         bold       = true,
@@ -159,7 +166,7 @@ end
 
 -- Read raw stored table (no resolution). Helper for snapshot/restore.
 local function readRaw()
-    return G_reader_settings:readSetting(Regions.SETTINGS_KEY) or {}
+    return require("lib/bookshelf_settings_store").read(Regions.SETTINGS_KEY) or {}
 end
 
 -- read() — returns a fully-resolved table keyed by region name. Always
@@ -171,6 +178,9 @@ end
 -- change between calls unless the user opens the line editor and saves
 -- a region. Returns the SHARED cached table; callers must not mutate.
 local _read_cache
+-- The line editor's draft while it previews on a surface that rebuilds from
+-- read() (see preview below): { key = region, entry = draft } or nil.
+local _preview
 function Regions.read()
     if _read_cache then return _read_cache end
     local raw = readRaw()
@@ -178,6 +188,7 @@ function Regions.read()
     for _i, key in ipairs(Regions.ORDER) do
         out[key] = resolveOne(key, raw[key])
     end
+    if _preview then out[_preview.key] = resolveOne(_preview.key, _preview.entry) end
     _read_cache = out
     return out
 end
@@ -185,6 +196,19 @@ end
 -- Drop the cache. Called from write() so the next read() reflects the
 -- new state; exposed for tests / one-off cache invalidation.
 function Regions.invalidateCache()
+    _read_cache = nil
+end
+
+-- preview(key, entry) -- read() answers with entry for that region until
+-- preview(nil); nothing is written. For the line editor's live preview where
+-- the line is not swapped in place but rebuilt with the shelf: the status
+-- line on the expanded shelf's strip and over the micro modules, whose height
+-- is part of the layout, so a bigger font has to move what is under it.
+-- write() and restore() end it, so a saved or restored region never keeps
+-- answering with a stale draft.
+function Regions.preview(key, entry)
+    if key ~= nil and not isRegionKey(key) then return end
+    _preview = key ~= nil and { key = key, entry = entry } or nil
     _read_cache = nil
 end
 
@@ -199,10 +223,10 @@ end
 -- to defaults (the entry is removed from storage entirely).
 function Regions.write(key, entry)
     if not isRegionKey(key) then return end
+    if _preview and _preview.key == key then _preview = nil end
     local stored = readRaw()
     stored[key] = entry
-    G_reader_settings:saveSetting(Regions.SETTINGS_KEY, stored)
-    G_reader_settings:flush()
+    require("lib/bookshelf_settings_store").save(Regions.SETTINGS_KEY, stored)   -- flushes
     Regions.invalidateCache()
 end
 
@@ -215,7 +239,12 @@ end
 -- "rating") fall through to Regions.DEFAULTS.
 Regions.FRESH_INSTALL = {
     status = {
-        template  = "%time_12h %spacer  %disk[if:batt]  %batt_icon%batt[/if][if:light]  %light_icon%light_pct[/if]  %wifi_icon",
+        -- The disk figure gets the same drive glyph the other readings have,
+        -- so the row reads as icon-and-value throughout instead of one bare
+        -- number among four labelled ones. U+F0A0, the glyph Regions.DEFAULTS
+        -- already uses for it; Private Use Area, which the bundled symbols
+        -- face covers.
+        template  = "%time_12h %spacer  \xEF\x82\xA0 %disk[if:batt]  %batt_icon%batt[/if][if:light]  %light_icon%light_pct[/if]  %wifi_icon",
         font_size = 14, bold = true, uppercase = false, alignment = "right",
     },
     title = {
@@ -228,7 +257,11 @@ Regions.FRESH_INSTALL = {
         font_face = "Caveat-Regular.ttf", font_size = 26, bold = false,
         uppercase = false, alignment = "left",
     },
+    -- OFF. The series it prints is already a pill in the tags line below, so
+    -- on this layout it was the same fact twice. The template stays, waiting
+    -- in the editor for anyone who enables the line.
     metadata = {
+        disabled  = true,
         template  = "[if:series]%series_name[if:series_num] / #%series_num[/if][/if]",
         font_size = 14, bold = true, uppercase = false, alignment = "right",
     },
@@ -236,7 +269,20 @@ Regions.FRESH_INSTALL = {
         template  = "[if:rating]%rating \xC2\xB7 [/if]%description",
         font_size = 16, bold = false, alignment = "left",
     },
-    tags = { disabled = false },
+    -- Series and genre only, one row. Author already has its own line
+    -- directly above; collections and folder say where the file lives rather
+    -- than what the book is. One row because the panel is a summary -- a
+    -- second row costs the description a line to show what the "+N" button
+    -- already reaches.
+    tags = {
+        disabled         = false,
+        show_author      = false,
+        show_series      = true,
+        show_collections = false,
+        show_genres      = true,
+        show_folder      = false,
+        max_rows         = 1,
+    },
     progress = {
         template   = "%book_pct  %bar  [if:book_time_left]%book_time_left[/if]",
         font_size  = 14, bold = true, uppercase = false, alignment = "left",
@@ -257,8 +303,7 @@ function Regions.applyFreshInstallDefaults()
             stored[key] = entry
         end
     end
-    G_reader_settings:saveSetting(Regions.SETTINGS_KEY, stored)
-    G_reader_settings:flush()
+    require("lib/bookshelf_settings_store").save(Regions.SETTINGS_KEY, stored)   -- flushes
     Regions.invalidateCache()
 end
 
@@ -274,6 +319,23 @@ end
 -- snapshot; nil clears the entry. Used by the line editor's Cancel path.
 function Regions.restore(key, snap)
     Regions.write(key, snap)
+end
+
+-- Which books show the reader's own stars in the Rating row (issue 484), the
+-- row's `show` field. In menu order; "all" is the default and stores nothing.
+--   all             every book, rated or not (five empty stars to tap)
+--   rated_finished  books with a rating, and finished books waiting for one
+--   rated           books with a rating only (rate from the book menu)
+Regions.RATING_SHOW = { "all", "rated_finished", "rated" }
+
+-- ratingShown(mode, book) -> does this book show the reader's own stars?
+function Regions.ratingShown(mode, book)
+    if mode ~= "rated_finished" and mode ~= "rated" then return true end
+    if type(book) ~= "table" then return false end
+    if (tonumber(book.rating) or 0) > 0 then return true end
+    if mode == "rated" then return false end
+    -- The repository names it "finished"; KOReader's own word is "complete".
+    return book.status == "finished" or book.status == "complete"
 end
 
 return Regions

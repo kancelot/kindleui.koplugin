@@ -8,8 +8,12 @@ package.loaded["device"] = {
     hasNaturalLight = function() return false end,
     home_dir = "/",
 }
+-- Signature matches KOReader's real datetime: (format, seconds, withoutSeconds).
+-- Durations route through Semantics.duration now (#348), which passes the
+-- reader's duration_format first; a single-argument stub silently received the
+-- format string where it expected seconds.
 package.loaded["datetime"] = {
-    secondsToClockDuration = function(s)
+    secondsToClockDuration = function(_fmt, s)
         if not s or s <= 0 then return "" end
         local h = math.floor(s / 3600)
         local m = math.floor((s % 3600) / 60)
@@ -76,6 +80,39 @@ test("metadata: literal text passes through", function()
     eq(Tokens.expand("Reading %title by %author.", bookFixture()),
        "Reading Dune by Frank Herbert.")
 end)
+-- %genres / %genre: the list view's request (#346) for what the hero already
+-- shows as pills. book.genres is stamped by Repo.buildBookMeta, so the record a
+-- list row renders already carries it.
+test("genres: %genres joins the list", function()
+    local b = bookFixture(); b.genres = { "Science Fiction", "Classics" }
+    eq(Tokens.expand("%genres", b), "Science Fiction, Classics")
+end)
+test("genres: %genre is the first one", function()
+    local b = bookFixture(); b.genres = { "Science Fiction", "Classics" }
+    eq(Tokens.expand("%genre", b), "Science Fiction")
+end)
+test("genres: empty when the book has none, so [if:genres] can gate it", function()
+    eq(Tokens.expand("%genres", bookFixture()), "")
+    eq(Tokens.expand("%genre",  bookFixture()), "")
+end)
+test("genres: an empty list reads as none rather than an empty separator", function()
+    local b = bookFixture(); b.genres = {}
+    eq(Tokens.expand("%genres", b), "")
+    eq(Tokens.expand("%genre",  b), "")
+end)
+test("genres: a single genre carries no separator", function()
+    local b = bookFixture(); b.genres = { "Poetry" }
+    eq(Tokens.expand("%genres", b), "Poetry")
+end)
+test("genres: non-string entries are skipped rather than crashing the row", function()
+    local b = bookFixture(); b.genres = { "Poetry", 42, "", "Essays" }
+    eq(Tokens.expand("%genres", b), "Poetry, Essays")
+end)
+test("genres: survives a nil book", function()
+    eq(Tokens.expand("%genres", nil), "")
+    eq(Tokens.expand("%genre",  nil), "")
+end)
+
 test("metadata: %hardcover_rating formats cached rating", function()
     local b = bookFixture(); b.hardcover_rating = 4.5
     eq(Tokens.expand("%hardcover_rating", b), "4.5")
@@ -234,8 +271,16 @@ end)
 test("device: %wifi off → wifi-off Nerd Font glyph", function()
     eq(Tokens.expand("%wifi", bookFixture(), { wifi = "off" }), "\xee\xb2\xa9")
 end)
-test("device: %wifi on → wifi Nerd Font glyph", function()
-    eq(Tokens.expand("%wifi", bookFixture(), { wifi = "on" }), "\xee\xb2\xa8")
+test("device: %wifi on AND linked → wifi Nerd Font glyph", function()
+    eq(Tokens.expand("%wifi", bookFixture(),
+                     { wifi = "on", connected = "yes" }), "\xee\xb2\xa8")
+end)
+-- Radio up but no link is NOT a connection: the two-glyph font cannot express
+-- a third state, and "no working connection" is what the reader needs to know.
+-- This keyed off the radio alone before the parity sweep (#348).
+test("device: %wifi on but unlinked → wifi-off glyph", function()
+    eq(Tokens.expand("%wifi", bookFixture(),
+                     { wifi = "on", connected = "no" }), "\xee\xb2\xa9")
 end)
 
 test("if: token-truthy", function()
@@ -274,6 +319,19 @@ test("device: [if:connected] gates the Wi-Fi icon on actual link (issue 181)", f
     -- bookends-style explicit comparison works too
     eq(Tokens.expand("[if:connected=yes]ON[/if]", bookFixture(), { connected = "yes" }), "ON")
     eq(Tokens.expand("[if:connected=yes]ON[/if]", bookFixture(), { connected = "no"  }), "")
+end)
+
+test("device: [if:light] collapses when the frontlight is OFF (#348)", function()
+    -- %light renders 0 as the word "OFF" so the strip reads as a statement
+    -- rather than a measurement. The condition must NOT follow it there: the
+    -- shipped default status template is "[if:light] %light_icon%light_pct[/if]",
+    -- so a truthy "OFF" puts a lit bulb glyph on screen with the light off.
+    eq(Tokens.expand("[if:light]ON[/if]", bookFixture(), { light = 0,  fl_max = 24 }), "")
+    eq(Tokens.expand("[if:light]ON[/if]", bookFixture(), { light = 12, fl_max = 24 }), "ON")
+    -- No frontlight at all stays collapsed, as before.
+    eq(Tokens.expand("[if:light]ON[/if]", bookFixture(), {}), "")
+    -- The display token itself is unchanged: still the word, not the number.
+    eq(Tokens.expand("%light", bookFixture(), { light = 0, fl_max = 24 }), "OFF")
 end)
 
 test("inline: [b]bold[/b] tags survive expansion", function()
@@ -463,6 +521,30 @@ test("sanitiseReviewHtml returns empty for nil/empty", function()
     eq(Tokens.sanitiseReviewHtml(""), "")
 end)
 
+test("reviewsHtml marks a spoiler review in its byline", function()
+    local html = Tokens.reviewsHtml{
+        reviews = { { user_name = "Reader Two", text = "<p>x</p>", spoiler = true } },
+    }
+    assert(html:find("<b>Spoiler</b>", 1, true), html)
+    local plain = Tokens.reviewsHtml{ reviews = { { user_name = "R", text = "<p>x</p>" } } }
+    assert(not plain:find("Spoiler", 1, true), plain)
+end)
+
+test("reviewsHtml: an empty list can say why, escaped", function()
+    local html = Tokens.reviewsHtml{ reviews = {}, empty_text = "Sign in <again>" }
+    assert(html:find("<p>Sign in &lt;again&gt;</p>", 1, true), html)
+    assert(not html:find("No non-spoiler", 1, true), html)
+    local plain = Tokens.reviewsHtml{ reviews = {} }
+    assert(plain:find("No non-spoiler reviews found.", 1, true), plain)
+end)
+
+test("reviewsHtml says 1 like, not 1 likes", function()
+    local one = Tokens.reviewsHtml{ reviews = { { user_name = "R", text = "<p>x</p>", likes_count = 1 } } }
+    assert(one:find("1 like", 1, true) and not one:find("1 likes", 1, true), one)
+    local two = Tokens.reviewsHtml{ reviews = { { user_name = "R", text = "<p>x</p>", likes_count = 2 } } }
+    assert(two:find("2 likes", 1, true), two)
+end)
+
 test("reviewsHtml italicises reviewer names and escapes them", function()
     local html = Tokens.reviewsHtml{
         title = "Dune", rating = 4, ratings_count = 10, reviews_count = 1,
@@ -487,6 +569,29 @@ test("reviewsHtml renders shared star glyphs for each review", function()
     -- (the overall rating/counts/Refresh line is a native widget row now, not
     -- part of this HTML -- see bookshelf_widget.lua's ReviewsHeader).
     has(html, '<p class="stars">' .. HC_STAR:rep(4) .. HC_EMPTY .. "</p>", "per-review star row")
+end)
+-- Hardcover stars round to the nearest half star (maintainer, 2026-11-14):
+-- they used to drop everything under the next half, so 3.9 showed 3 1/2 and
+-- 3.4 showed 3. Under .25 rounds down, .25 to .74 is a half, .75 up is full.
+test("starString rounds a Hardcover rating to the nearest half star", function()
+    local function row(full, half, empty)
+        return HC_STAR:rep(full) .. HC_HALF:rep(half) .. HC_EMPTY:rep(empty)
+    end
+    eq(Tokens.starString(3.0),  row(3, 0, 2), "3.0")
+    eq(Tokens.starString(3.24), row(3, 0, 2), "3.24 rounds down")
+    eq(Tokens.starString(3.25), row(3, 1, 1), "3.25 is a half")
+    eq(Tokens.starString(3.5),  row(3, 1, 1), "3.5")
+    eq(Tokens.starString(3.74), row(3, 1, 1), "3.74 is a half")
+    eq(Tokens.starString(3.75), row(4, 0, 1), "3.75 rounds up")
+    eq(Tokens.starString(3.9),  row(4, 0, 1), "3.9 rounds up")
+    eq(Tokens.starString(4.8),  row(5, 0, 0), "4.8 is five")
+    eq(Tokens.starString(0.2),  row(0, 0, 5), "0.2 shows empty stars, not nothing")
+    eq(Tokens.halfStars(4.3), 4.5)
+    eq(Tokens.halfStars(4.2), 4)
+end)
+test("the top panel's Hardcover stars use the same rounding", function()
+    local src = io.open("lib/bookshelf_hero_card.lua"):read("*a")
+    assert(src:find("halfStars(", 1, true), "the top panel rounds its own way")
 end)
 test("reviewsHtml formats the date (ISO fallback without datetime module)", function()
     local html = Tokens.reviewsHtml{
@@ -541,6 +646,15 @@ test("autoLinkReportHtml: lists linked books and counts no-id (exact mode)", fun
     assert(html:find("Not matched %(1%)"), "not-matched section missing")
     assert(html:find("No identifier %(184%)"), "no-id count missing")
     assert(html:find("Obscure Title", 1, true), "not-matched name missing")
+end)
+
+test("autoLinkReportHtml: a pass that ended by itself says why, escaped", function()
+    local html = Tokens.autoLinkReportHtml{ cancelled = true, linked = {}, nomatch = {},
+        why = "Hardcover's daily limit <reached>" }
+    assert(html:find("<p>Hardcover&#39;s daily limit &lt;reached&gt;</p>", 1, true)
+        or html:find("<p>Hardcover's daily limit &lt;reached&gt;</p>", 1, true), html)
+    local plain = Tokens.autoLinkReportHtml{ cancelled = true, linked = {}, nomatch = {} }
+    assert(not plain:find("daily limit", 1, true))
 end)
 
 test("autoLinkReportHtml: best-guess shows score and no no-id section", function()
@@ -664,8 +778,10 @@ test("the hero drops %bar{rel} when it drops %bar", function()
     -- one-line version it ran on and swallowed unrelated source that happened
     -- to contain a brace pattern -- so the test passed the check it was
     -- supposed to fail and reported the wrong reason for failing the next one.
+    -- (pbook: the book as the progress line expands it, without a position
+    -- when Sources.noPosition says it has none.)
     local block = src:match(
-        "if not %(book and book%.book_pct%) then(.-)if not Tokens%.isEmpty")
+        "if not %(pbook and pbook%.book_pct%) then(.-)if not Tokens%.isEmpty")
     assert(block, "the unopened-book strip is gone or was renamed")
     -- COMMENTS OUT FIRST, the same precaution _test_list_row_budget takes on
     -- its own source read: the comment beside this code quotes the pattern it
@@ -836,8 +952,10 @@ test("%books_read reads the state, like every device token", function()
                      { books_read = 42 }), "read: 42")
     -- %sysused (PR 343): same device-state contract as %mem/%ram.
     eq(Tokens.expand("%sysused", bookFixture()), "")
-    eq(Tokens.expand("%sysused", bookFixture(), { sysused_mib = 187 }),
-       "187 MiB")
+    -- Bytes, not MiB: the state carries raw values and token_semantics
+    -- formats them, so the two plugins cannot round differently (#348).
+    eq(Tokens.expand("%sysused", bookFixture(),
+                     { sysused_bytes = 187 * 1024 * 1024 }), "187M")
     -- The stats-plugin twin follows the same contract.
     eq(Tokens.expand("%books_started", bookFixture()), "")
     eq(Tokens.expand("started: %books_started", bookFixture(),
@@ -865,6 +983,23 @@ test("%calibre{field}: works in conditionals, truthy and compared", function()
        "hit")
     eq(Tokens.expand("[if:calibre{pubdate}>1980]late[else]early[/if]", book),
        "early")
+end)
+
+test("menuPreview strips modifiers off the delimited %<token> form too", function()
+    -- The strip predates %<token> wrapping and only matches a BARE name, so
+    -- %<description>{x4} expanded the blurb and left a literal "{x4}" stranded
+    -- in the middle of the menu row -- the exact leak the strip exists to stop.
+    local book = bookFixture()
+    book.description = "A blurb."
+    local preview = Tokens.menuPreview("%<description>{x4}", book)
+    assert(preview:find("A blurb", 1, true),
+        "the preview must still show the expanded text, got: " .. preview)
+    assert(not preview:find("{x4}", 1, true),
+        "the modifier leaked into the preview: " .. preview)
+    -- and the widget-shaped ones keep their preview glyphs through the form
+    local bar = Tokens.menuPreview("%<bar>{rel}", book)
+    assert(not bar:find("{rel}", 1, true), "modifier leaked: " .. bar)
+    assert(bar:find(Tokens.BAR_PREVIEW, 1, true), "bar lost its preview: " .. bar)
 end)
 
 test("%calibre{field}: survives menuPreview's modifier strip", function()

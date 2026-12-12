@@ -25,10 +25,20 @@ local ListGeom = require("lib/bookshelf_list_geom")
 
 local src = io.open("lib/bookshelf_widget.lua"):read("*a")
 
+-- Memoised: the extraction is a lazy pattern match over the whole of
+-- bookshelf_widget.lua (~700KB), and the cases below drive it from nested
+-- loops -- every device baseline, every row height, every combination. Doing
+-- the match per case cost this suite over three minutes, which was ~98% of
+-- the entire test run. The answer cannot change within a run: the source is
+-- read once, at load.
+local _body_cache = {}
 local function bodyOf(name)
+    local hit = _body_cache[name]
+    if hit then return hit end
     local body = src:match("\nfunction BookshelfWidget:" .. name
         .. "%(%)\n(.-)\nend\n")
     assert(body, "could not find BookshelfWidget:" .. name .. "() - renamed?")
+    _body_cache[name] = body
     return body
 end
 
@@ -283,10 +293,20 @@ end)
 -- take arguments, so the body is wrapped back into a function with its real
 -- signature and `self` becomes an explicit first parameter rather than a
 -- global.
+-- The match is memoised like bodyOf's: it scans the whole widget source, and
+-- the sweeps call this per case (it was ~98% of the suite's three minutes
+-- again). Only the compile depends on env.
+local _method_cache = {}
 local function methodOf(name, env)
-    local params, body = src:match("\nfunction BookshelfWidget:" .. name
-        .. "%((.-)%)\n(.-)\nend\n")
-    assert(body, "could not find BookshelfWidget:" .. name .. "(...) - renamed?")
+    local hit = _method_cache[name]
+    if not hit then
+        local params, body = src:match("\nfunction BookshelfWidget:" .. name
+            .. "%((.-)%)\n(.-)\nend\n")
+        assert(body, "could not find BookshelfWidget:" .. name .. "(...) - renamed?")
+        hit = { params = params, body = body }
+        _method_cache[name] = hit
+    end
+    local params, body = hit.params, hit.body
     local wrapped = "return function(self, " .. params .. ")\n" .. body .. "\nend"
     return compile(wrapped, env, name)()
 end
@@ -366,6 +386,22 @@ local BASELINES = { PW5, PW3, KBASIC, STOCK }
 local COMBOS = { { false, false }, { true, false },
                  { false, true },  { true, true } }
 
+-- methodOf used to re-match the whole of bookshelf_widget.lua on every call
+-- (its match is memoised now, like bodyOf's). bandOf runs from the nested loops
+-- below, so extracting a SECOND method per case put two minutes on the sweep
+-- when it was measured. The compiled helper only varies with the baseline's
+-- Size.padding.large, so it is cached on that.
+local _hero_chip_pad = {}
+local function heroChipPadOf(pad_large)
+    local hit = _hero_chip_pad[pad_large]
+    if not hit then
+        hit = methodOf("_heroChipPad",
+                       { Size = { padding = { large = pad_large } } })
+        _hero_chip_pad[pad_large] = hit
+    end
+    return hit
+end
+
 -- The plan now leans on _listBand for the band and its three pads, and on
 -- _listRows for the reader's row count. Both are supplied here so the
 -- extracted body runs -- and _listBand is driven from ITS OWN source rather
@@ -385,6 +421,17 @@ local function bandOf(o, expanded, hide_chips)
         _layoutPrimitives = function() return o.PAD, o.content_w, o.chip_h end,
         _statusStripHeight = function() return o.strip end,
         _listCollapsedHeroHeight = function() return o.cover_hero end,
+        -- Driven from ITS OWN source, for the reason _listBand is: the
+        -- hero-to-chips gap was the same expression copied at seven sites
+        -- until it became one helper, and a hand-written copy here would let
+        -- the band drift from the layout again with the suite still green.
+        _heroChipPad = heroChipPadOf(o.pad_large or 24),
+        -- Whether there IS a strip to separate the chips from is an
+        -- environment fact -- the helper reads the hero regions out of
+        -- settings.reader.lua -- so it is stubbed, not extracted. Every
+        -- baseline above was measured WITH the status strip, which is what
+        -- their row counts pin; the empty-strip gap is _test_hero_chip_pad's.
+        _expandedStripEmpty = function() return false end,
     }
     return methodOf("_listBandUncached", env)(self, expanded, hide_chips)
 end
@@ -413,6 +460,13 @@ local function bandPlan(o, expanded, hide_chips, rows_setting)
         _listRows      = function(_s, max_rows)
             if not rows_setting then return nil end
             return math.max(1, math.min(rows_setting, max_rows or rows_setting))
+        end,
+        -- What the EXPANDED list shows. These baselines pin the DEFAULT
+        -- layout, so it is the fill at this height; the reader's own zoom is
+        -- exercised by _test_grid_zoom_ladder.
+        _listExpandedCount = function(_s)
+            return ListGeom.rowsThatFit(bandOf(o, true, hide_chips).band,
+                                        o.row_h, o.row_gap)
         end,
     }
     return methodOf("_listBandPlanUncached", env)(self, expanded, hide_chips)
@@ -871,7 +925,8 @@ local function heroPair(o)
         _gridCols      = function() return n_cols end,
         _bookGap       = function(_s, pad) return pad end,
         _coverAspect   = function() return aspect end,
-        _shelfLabelMode = function() return nil end,
+        _shelfLabelMode = function() return o.own_mode end,
+        _anyShelfShowsCaptions = function() return o.any_captions or false end,
         _listMinRowHeight = function() return row_h end,
     }
     local split = methodOf("_collapsedGridSplit", env)
@@ -882,9 +937,34 @@ local function heroPair(o)
     -- would answer with a list row count.
     env._asCoverGrid = function(fn) pinned = pinned + 1 return fn() end
     local hero = methodOf("_listCollapsedHeroHeight", env)(self, false)
-    local _shelf_h, grid_hero = split(self, false)
-    return hero, grid_hero, pinned
+    local shelf_h, grid_hero = split(self, false)
+    return hero, grid_hero, pinned, shelf_h
 end
+
+t.test("the hero is one height on every shelf whenever any shelf shows captions", function()
+    -- Home holding only folders as divider cards prints no caption strip,
+    -- Series does: the hero used to grow ~54 px on Home (tutorial clip and
+    -- PW5, 2026-10-11). Now the strip-less shelf's ROWS are a strip shorter
+    -- and its hero is the captioned shelf's.
+    for _i, base in ipairs({ {}, { n_shelves = 3 }, { height = 1248, n_shelves = 1, n_cols = 6 } }) do
+        local function with(extra)
+            local o = {}
+            for k, v in pairs(base) do o[k] = v end
+            for k, v in pairs(extra) do o[k] = v end
+            return o
+        end
+        local _h1, hero_cap, _p1, row_cap = heroPair(with{ own_mode = "title", any_captions = true })
+        local _h2, hero_none, _p2, row_none = heroPair(with{ own_mode = nil, any_captions = true })
+        assert(hero_cap == hero_none, string.format(
+            "hero %d with a caption strip, %d without: it jumps between shelves", hero_cap, hero_none))
+        local strip = 12 + math.floor(14 * 1.3)   -- Size.padding.default + the label line
+        assert(row_cap - row_none == strip, string.format(
+            "a strip-less row should be one strip (%d) shorter, got %d", strip, row_cap - row_none))
+        -- Captions off everywhere: the hero keeps the room no strip needs.
+        local _h3, hero_off = heroPair(with{ own_mode = nil, any_captions = false })
+        assert(hero_off >= hero_cap, "with no captions anywhere the hero must not lose the strip's room")
+    end
+end)
 
 t.test("the list hero is fetched from the grid, under the covers pin", function()
     local hero, grid_hero, pinned = heroPair()
@@ -1088,10 +1168,27 @@ function()
     -- FrameContainer:getSize() counts bordersize. Toggling the thickness would
     -- resize the frame and shift every row on the page each time the selection
     -- moved.
-    assert(row_src:match("bordersize%s*=%s*BORDER"),
-        "the row's border must be present in every state, at a constant "
-        .. "thickness; only its COLOUR may depend on focus")
-    assert(row_src:match("color%s*=%s*%(focused"),
+    -- The invariant is that border + padding is CONSTANT, not that the
+    -- border is literally BORDER everywhere. Over a wallpaper an unfocused
+    -- row paints no card at all, so it draws no border either -- the border
+    -- would otherwise outline the very plate being withheld -- and hands that
+    -- width to the padding instead. Same total, same row height, nothing
+    -- shifts. Asserting the literal caught that as a regression when it is
+    -- the opposite: the rule held, the spelling changed.
+    local border = row_src:match("card_border%s*=%s*BORDER")
+    assert(border, "the row no longer starts from a full-thickness border")
+    local swap = row_src:match("card_border%s*=%s*0%s*\n%s*card_pad%s*=%s*([^\n]+)")
+    assert(swap and swap:find("INNER + BORDER", 1, true), string.format(
+        "a row that drops its border must give the width to padding, or "
+        .. "every row in the band changes height; padding became %q",
+        tostring(swap)))
+    assert(row_src:match("bordersize%s*=%s*card_border"),
+        "the frame no longer takes the thickness that was reasoned about")
+    -- The colour still turns on focus, through the `ring` term below rather
+    -- than on `focused` directly -- same condition, named once so the
+    -- marks-itself exception cannot drift apart from the colour that depends
+    -- on it.
+    assert(row_src:match("color%s*=%s*ring and ListRow%.ROW_FG or ListRow%.ROW_BG"),
         "the selection box should change colour on focus")
     -- ...unless the row's content already marks itself. A button row is a
     -- SpineWidget card that thickens its OWN border when selected, and the row
@@ -1284,8 +1381,12 @@ t.test("the pinch moves the row count and nothing else", function()
     local body = src:match("\nfunction BookshelfWidget:_nudgeListRows%(delta%)\n(.-)\nend\n")
     assert(body, "_nudgeListRows is gone or was renamed")
     body = body:gsub("%-%-[^\n]*", "")
-    assert(body:match("_setChipListRows"),
-        "the pinch must write the row count")
+    -- Whichever shelf is on screen: collapsed it writes the row count,
+    -- expanded it writes the count that shelf shows and lets the collapsed
+    -- one follow only where it must (see _test_grid_zoom_ladder).
+    assert(body:match("list_rows"), "the pinch must write a row count")
+    assert(body:match("list_rows_expanded"),
+        "the expanded shelf must write its own count")
     assert(not body:match("list_font_scale"),
         "the pinch must not touch the font scale any more -- that is the "
         .. "whole point of separating them")
@@ -1389,6 +1490,62 @@ t.test("boxHeight bills VISIBLE lines, not the whole description", function()
         "a short box must bill its actual lines, got " .. fn(short))
 end)
 
+t.test("boxHeight bills the glyph overhang the box's bitmap carries", function()
+    -- Issue 510: TextBoxWidget's bitmap is line_glyph_extra_height taller
+    -- than its lines when the glyphs outgrow the pitch (a bold name), and
+    -- getSize reports the bitmap. Billing lines alone let a wrapped cell
+    -- outgrow its slot and paint over the rule above it.
+    local body = row_src:match("\nlocal function boxHeight%b()\n(.-)\nend\n")
+    local compile = loadstring or load
+    local fn = assert(compile("return function(box)\n" .. body .. "\nend"))()
+    local box = { vertical_string_list = { 1, 2 }, lines_per_page = 2,
+                  line_height_px = 35, line_glyph_extra_height = 2 }
+    assert(fn(box) == 72, "expected 72, got " .. fn(box))
+end)
+
+t.test("fitBox: a wrapped box never outgrows its offer, and reports its bitmap", function()
+    -- The real fitBox and boxHeight, run against a TextBoxWidget stand-in
+    -- that sizes itself the way KOReader's does: lines_per_page from the
+    -- height it is given (at least one line), bitmap = height + overhang.
+    local compile = loadstring or load
+    local hb = row_src:match("\nlocal function boxHeight%b()\n(.-)\nend\n")
+    local fb = row_src:match("\nlocal function fitBox%(line, flat, w, offer%)\n(.-)\nend\n")
+    assert(fb, "fitBox is gone or was renamed")
+    local LH, EXTRA, LINES = 35, 2, 2
+    local function make(h)
+        h = math.max(h, LH)
+        local b = { vertical_string_list = {}, line_height_px = LH,
+                    line_glyph_extra_height = EXTRA, height = h,
+                    lines_per_page = math.floor(h / LH) }
+        for k = 1, LINES do b.vertical_string_list[k] = k end
+        b.free = function() end
+        return b
+    end
+    local env = { math = math }
+    local function load_in(code)
+        local f = assert(compile(code))
+        if setfenv then setfenv(f, env) end
+        return f
+    end
+    if not setfenv then
+        load_in = function(code) return assert(load(code, "fit", "t", env)) end
+    end
+    env.boxHeight = load_in("return function(box)\n" .. hb .. "\nend")()
+    env.wrapBox = function(_line, _flat, _w, h) return make(h) end
+    local fit = load_in("return function(line, flat, w, offer)\n" .. fb .. "\nend")()
+    for _i, offer in ipairs({ 70, 71, 72, 73, 74, 200 }) do
+        local box, used = fit({}, "x", 100, offer)
+        local bitmap = box.height + EXTRA
+        assert(used == bitmap, ("offer %d: used %d but the bitmap is %d"):format(offer, used, bitmap))
+        assert(used <= offer, ("offer %d: the box is %d tall"):format(offer, used))
+    end
+    -- Two lines no longer fit in 70 once the overhang is counted: one line.
+    local box = fit({}, "x", 100, 70)
+    assert(box.lines_per_page == 1, "70px holds one 35px line plus overhang")
+    box = fit({}, "x", 100, 72)
+    assert(box.lines_per_page == 2, "72px holds both lines and the overhang")
+end)
+
 t.test("the emptiness test and the wrap path read PLAIN text", function()
     -- lineText leaves the markup in for the renderer, so both readers that
     -- ask a QUESTION about the text have to strip it first. Miss the first and
@@ -1487,9 +1644,19 @@ local function rowHeightFor(o, rows_setting, natural, min_row)
             if not rows_setting then return nil end
             return math.max(1, math.min(rows_setting, max_rows or rows_setting))
         end,
+        -- The height solve the body defers to, restated here rather than
+        -- extracted: what these baselines pin is the arithmetic AROUND it.
+        _listSolveRowHeight = function(_s, b, rows)
+            local gap = o.row_gap
+            local usable = b.band - 2 * b.base_top_pad
+            local pitch  = math.floor((usable + gap) / rows)
+            return math.max(min_row or 40, pitch - gap)
+        end,
     }
-    return compile(bodyOf("_listRowHeightUncached"), env,
-                   "_listRowHeightUncached")()
+    -- The body takes the state it is solving for: with an expanded count set,
+    -- the expanded shelf solves against its own band. Collapsed here, which
+    -- is the state every baseline below is measured in.
+    return methodOf("_listRowHeightUncached", env)(env.self, false)
 end
 
 t.test("no row count saved means the layout does not move", function()

@@ -48,6 +48,9 @@ for _, name in ipairs({
     package.preload[name] = function() return make_widget_base() end
 end
 
+-- The pencil glyph is a text widget in the symbols font.
+package.preload["lib/bookshelf_colour_text"] = function() return make_widget_base() end
+package.preload["lib/bookshelf_fonts"] = function() return { getFace = function() return {} end } end
 package.preload["ui/geometry"] = function()
     local G = {}
     function G:new(t)
@@ -59,11 +62,15 @@ package.preload["ui/geometry"] = function()
     return G
 end
 package.preload["ui/size"] = function()
-    return { padding = { fullscreen = 10, default = 5 }, border = { default = 1 } }
+    -- `line` is real KOReader API (Size.line.thin/medium/thick); the overlay
+    -- uses it for the footer hairline, so the stub has to carry it.
+    return { padding = { fullscreen = 10, default = 5 }, border = { default = 1 },
+             line = { thin = 1, medium = 2, thick = 3 } }
 end
 package.preload["ffi/blitbuffer"] = function()
     return { COLOR_WHITE = "white", COLOR_BLACK = "black",
-             Color8 = function(n) return { v = n } end }
+             Color8 = function(n) return { v = n } end,
+             gray = function(f) return { gray = f } end }
 end
 package.preload["device"] = function()
     return {
@@ -113,6 +120,9 @@ package.preload["lib/bookshelf_hero_card"] = function()
     return { buildStatusRow = function() return nil end }   -- no status row in reader
 end
 
+package.loaded["logger"] = package.loaded["logger"] or {
+    dbg = function() end, info = function() end,
+    warn = function() end, err = function() end }
 local FooterGeom    = require("lib/bookshelf_footer_geom")
 local ReaderButtons = require("lib/bookshelf_reader_buttons")
 local MicroFS       = require("lib/bookshelf_micro_fullscreen")
@@ -219,7 +229,7 @@ local function reset(over)
     build_args = nil
 end
 
-local MARGIN = math.min(math.floor(10 * 2 * 0.8), math.floor(SW * 0.03))
+local MARGIN = math.min(math.floor(15 * 2 * 0.8), math.floor(SW * 0.03))
 
 -- ── the launcher's own paint matches its published paint spec ─────────────────
 t.test("paintSpec describes exactly what the launcher paints (defaults)", function()
@@ -263,7 +273,7 @@ t.test("overlay glyphs land on the launcher's painted boxes (adjusted launcher)"
     local offs = overlayOffsets(ov)
     local bars_box, grid_box = union(bars), union(grid)
     assert(offsetPresent(offs, bars_box), string.format(
-        "hamburger must be repainted at %d,%d (the launcher's own position)",
+        "the pencil must take the hamburger's spot at %d,%d (the launcher's own position)",
         bars_box.x, bars_box.y))
     assert(offsetPresent(offs, grid_box), string.format(
         "close-X must replace the grid glyph at %d,%d", grid_box.x, grid_box.y))
@@ -282,7 +292,7 @@ t.test("overlay glyphs follow a right-side launcher", function()
     local offs = overlayOffsets(ov)
     local bars_box = union(bars)
     assert(bars_box.x > SW / 2, "reader side=right puts the hamburger on the right")
-    assert(offsetPresent(offs, bars_box), "hamburger repainted on the right")
+    assert(offsetPresent(offs, bars_box), "pencil painted at the hamburger's spot on the right")
     assert(offsetPresent(offs, union(grid)), "close-X repainted on the left")
 end)
 

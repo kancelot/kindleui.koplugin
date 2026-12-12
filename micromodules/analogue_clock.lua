@@ -35,6 +35,27 @@ local function readSize()
     return v
 end
 
+--- Can this cell hold a clock face AND a date line?
+---
+--- Content is pad + face + pad + date, and the face has a minimum diameter, so
+--- in a short cell the face stops shrinking while the date keeps its reserve:
+--- the content grows past the cell and ClipContainer cuts the date through the
+--- middle. Exposed for tests because it decides whether a visible line is
+--- dropped, and getting it wrong loses the date in cells that could hold it.
+--- Does this cell lay out face and date side by side? Only a cell that is
+--- clearly wider than tall (a 2x1 on the grid): there the date goes beside a
+--- full-height face instead of squeezing a small face above it. Callers with
+--- no height (start menu, picker) keep the stacked layout.
+local function sideBySide(width, avail_h)
+    if not (width and avail_h and avail_h > 0) then return false end
+    return width >= avail_h * 1.5
+end
+
+local function dateFits(avail_h, pad, date_h, min_diam)
+    if not (avail_h and pad and date_h and min_diam) then return true end
+    return (avail_h - 3 * pad - date_h) >= min_diam
+end
+
 local function readShowDate()
     local Store = require("lib/bookshelf_settings_store")
     local v = Store.read(DATE_KEY, true)
@@ -60,6 +81,19 @@ local function buildFace(diam, now, scale_pct)
     local Screen     = require("device").screen
     local unit = math.max(1, Screen:scaleBySize(1) * (scale_pct or 100) / 100)
     local function w(k) return unit * k end -- float weights, for crisp AA
+
+    -- The face is composited OVER whatever is already in the buffer, so its
+    -- colour is a luminance level rather than a Blitbuffer colour -- and it was
+    -- a hard-coded 0. Black ticks and hands on the dark theme's near-black card
+    -- is a blank square where the clock should be. COLOR_PRIMARY is the ink the
+    -- card was themed for; take its level and keep 0 as the fallback, which is
+    -- what the light theme resolves to anyway.
+    local face_ink = 0
+    local ok_sm, SM = pcall(require, "lib/bookshelf_start_menu_modules")
+    if ok_sm and type(SM) == "table" and type(SM.COLOR_PRIMARY) ~= "nil" then
+        local ok_l, lum = pcall(function() return SM.COLOR_PRIMARY:getColor8().a end)
+        if ok_l and type(lum) == "number" then face_ink = lum end
+    end
 
     local tm    = os.date("*t", now)
     local minA  = (tm.min / 60) * 2 * math.pi
@@ -91,7 +125,7 @@ local function buildFace(diam, now, scale_pct)
         local function blend(px, py, cov, ink)
             if cov <= 0 or px < x0 or px > x1b or py < y0 or py > y1b then return end
             if cov > 1 then cov = 1 end
-            ink = ink or 0
+            ink = ink or face_ink
             local g = bb:getPixel(px, py):getColor8().a
             bb:setPixel(px, py, Blitbuffer.Color8(floor(g * (1 - cov) + ink * cov + 0.5)))
         end
@@ -155,8 +189,8 @@ local function showSettings(ctx)
             end,
         }
     end
-    dialog = ButtonDialog:new{
-        title        = _("Analogue clock"),
+    dialog = ButtonDialog:new(require("lib/bookshelf_module_kit").withClose{
+        title        = _("Analog clock"),
         title_align  = "center",
         width_factor = 0.7,
         buttons      = {
@@ -173,13 +207,13 @@ local function showSettings(ctx)
                 },
             },
         },
-    }
+    })
     UIManager:show(dialog)
 end
 
 return {
     key   = "analogue_clock", -- stable id stored in user menus; never change it
-    title = _("Analogue clock"),
+    title = _("Analog clock"),
     summary = _("Device clock. Works offline."),
     -- The round face reads best as a square; the hero grid packs square-aspect
     -- modules tightly (more per row) rather than stretching them wide. (The
@@ -203,7 +237,7 @@ return {
         local width, scale_pct, preview, avail_h = ctx.width, ctx.scale, ctx.preview, ctx.height
         local Blitbuffer      = require("ffi/blitbuffer")
         local Fonts           = require("lib/bookshelf_fonts")
-        local TextWidget      = require("ui/widget/textwidget")
+        local TextWidget      = require("lib/bookshelf_colour_text")
         local VerticalGroup   = require("ui/widget/verticalgroup")
         local VerticalSpan    = require("ui/widget/verticalspan")
         local CenterContainer = require("ui/widget/container/centercontainer")
@@ -223,18 +257,91 @@ return {
         if avail_h and avail_h > 0 then
             date_px = math.min(date_px, math.max(10, math.floor(avail_h * 0.16)))
         end
-        local date_h = math.floor(date_px * 1.4 + 0.5) -- one line incl. leading
+        -- The height the date line really takes, measured with the face it is
+        -- drawn in. It used to be estimated from date_px, but Font:getFace scales
+        -- its size by the screen again, so on a screen that scales a lot
+        -- (Auto DPI on a 300 dpi Kobo, about 2.2x) the line was ~40 px taller
+        -- than the reserve, the cell's content outgrew it and the date was
+        -- clipped at the bottom (discussion 615). The font size is left as it
+        -- was: it is how the date has always looked.
+        local date_h
+        do
+            local probe = TextWidget:new{
+                text = "Ag", face = Fonts:getFace("cfont", date_px, { italic = true }) }
+            date_h = probe:getSize().h
+            probe:free()
+        end
 
         -- small/medium are capped and centre in the natural left/right slack,
         -- with tight uniform vertical padding. "large" is inset by an equal,
         -- larger margin on every side (it would otherwise fill the width and
         -- sit tight top/bottom). Padding is uniform: top, clock-to-date, bottom.
         local size = preview and "small" or readSize()
+        local show_date = readShowDate()
+
+        -- Wide cell: face on the left at full height, the date beside it on
+        -- two lines (weekday, then day and month), sized to the space left.
+        if show_date and not preview and sideBySide(mw, avail_h) then
+            local HorizontalGroup = require("ui/widget/horizontalgroup")
+            local HorizontalSpan  = require("ui/widget/horizontalspan")
+            local LocalDate       = require("lib/bookshelf_localdate")
+            local pad  = px(8)
+            local diam = math.max(px(40), math.min(avail_h - 2 * pad, math.floor(mw / 2) - pad))
+            local scale = math.max(50,
+                math.floor(diam / math.max(1, Screen:scaleBySize(84)) * 100 + 0.5))
+            local text_w = mw - diam - 3 * pad
+            local lines = { LocalDate.localize(os.date("%A", now)),
+                            LocalDate.localize(os.date("%d %B", now)) }
+            -- As big as a fifth of the face, then down until the longer line fits.
+            local size_px = math.max(date_px, math.floor(diam * 0.2))
+            local face = Fonts:getFace("cfont", size_px, { italic = true })
+            local widest = 0
+            for _i, l in ipairs(lines) do
+                local probe = TextWidget:new{ text = l, face = face }
+                widest = math.max(widest, probe:getSize().w)
+                probe:free()
+            end
+            if widest > text_w and widest > 0 then
+                size_px = math.max(8, math.floor(size_px * text_w / widest))
+                face = Fonts:getFace("cfont", size_px, { italic = true })
+            end
+            local dates = VerticalGroup:new{ align = "left" }
+            for _i, l in ipairs(lines) do
+                dates[#dates + 1] = TextWidget:new{
+                    text = l, face = face, fgcolor = SM.COLOR_PRIMARY,
+                    max_width = math.max(1, text_w),
+                }
+            end
+            local row = HorizontalGroup:new{
+                align = "center",
+                buildFace(diam, now, scale),
+                HorizontalSpan:new{ width = pad },
+                dates,
+            }
+            return CenterContainer:new{
+                dimen = Geom:new{ w = mw, h = diam + 2 * pad },
+                row,
+            }
+        end
+
         local pad, diam, face_scale
         if avail_h and avail_h > 0 and not preview then
             -- Height-aware (hero grid): fill the cell.
             pad = px(8)
-            local date_reserve = readShowDate() and (date_h + pad) or 0
+            -- DROP the date when the cell cannot hold a face AND a date line.
+            -- diam has a px(40) floor, so in a short cell the face stops
+            -- shrinking while the date keeps its reserve, the content grows
+            -- past avail_h, and ClipContainer cuts the date in half -- a date
+            -- sliced through the middle reads as broken rendering rather than
+            -- as a layout choice. The fit loop cannot rescue it either: the
+            -- font size has its own floor. Losing the line is the better
+            -- failure. Seen after the hero grid started pairing flex modules
+            -- (issue #359), which makes rows taller and cells squarer, but the
+            -- same shape was always reachable with enough modules.
+            if show_date and not dateFits(avail_h, pad, date_h, px(40)) then
+                show_date = false
+            end
+            local date_reserve = show_date and (date_h + pad) or 0
             diam = math.max(px(40),
                 math.min(mw - 2 * pad, avail_h - 2 * pad - date_reserve))
             face_scale = math.max(50,
@@ -252,7 +359,7 @@ return {
         local content = VerticalGroup:new{ align = "center" }
         content[#content + 1] = VerticalSpan:new{ width = pad }
         content[#content + 1] = buildFace(diam, now, face_scale)
-        if readShowDate() then
+        if show_date then
             content[#content + 1] = VerticalSpan:new{ width = pad } -- clock-to-date
             -- SHORTEN the format before shrinking the font: try full, then
             -- abbreviated, then numeric, and use the LONGEST that fits the cell

@@ -51,14 +51,26 @@ local function viewMode(opts)
     local env = {
         ViewMode = ViewMode,
         _covers_pin = opts.pin or 0,
+        -- The chip's record, for an Auto chip's levels and a Spines pin's
+        -- catalogue check.
+        require = function(m)
+            if m == "lib/bookshelf_tab_model" then
+                return { getById = function() return opts.tab or { source = { kind = "all" } } end }
+            elseif m == "lib/bookshelf_sources" then
+                return { isPaged = function(k) return k == "komga" or k == "orbit" end,
+                         spinesOk = function(k) return k ~= "komga" end }
+            end
+            error("unexpected require " .. m)
+        end,
         -- The ONE settings key the resolver may read is the search view --
         -- and only on the search branch (asserted per test below). Any other
         -- key is the old three-global model growing back.
         BookshelfSettings = {
             read = function(k)
-                assert(k == "search_view_mode",
+                assert(k == "search_view_mode" or k == "search_view_level1" or k == "search_view_level2",
                     "_viewMode read an unexpected settings key: " .. tostring(k))
                 settings_reads = settings_reads + 1
+                if k ~= "search_view_mode" then return nil end
                 return opts.search_mode
             end,
         },
@@ -67,6 +79,7 @@ local function viewMode(opts)
         _expanded         = opts.expanded,
         _isDrilledIn      = function() return opts.in_folder == true end,
         _isSearchResults  = function() return opts.in_search == true end,
+        _searchLevel      = function() return opts.in_search == true, false end,
         _chipViewMode     = function()
             return ViewMode.chipOverride(opts.chip_mode)
         end,
@@ -84,16 +97,44 @@ t.test("UNSET is covers everywhere: the pre-list-view shelf", function()
     assert(settings_reads == 0, "the chip path must not read settings")
 end)
 
-t.test("a chip set to Auto gets the policy: covers collapsed, list expanded or drilled",
-function()
-    -- The policy the maintainer named: "auto: list when expanded or lists
-    -- inside folders". Nothing configurable inside it -- but it must now be
-    -- CHOSEN, stored on the chip like the other two modes.
+t.test("a chip set to Auto shows Level 1 at its top level and Level 2 drilled in", function()
+    -- 5.4.3: Auto is chosen per drill level, Level 1 covers and Level 2 list
+    -- by default. Expanded at the top level follows Level 1 (maintainer,
+    -- 2026-10-11: levels are drill depth), where the old fixed policy listed.
     local M = ViewMode.AUTO
     assert(viewMode{ expanded = false, chip_mode = M } == "covers")
-    assert(viewMode{ expanded = true, chip_mode = M } == "list")
+    assert(viewMode{ expanded = true, chip_mode = M } == "covers", "expanded follows Level 1")
     assert(viewMode{ expanded = false, in_folder = true, chip_mode = M } == "list")
     assert(viewMode{ expanded = true,  in_folder = true, chip_mode = M } == "list")
+    -- The tutorial's author shelf: a list of authors, their books as covers.
+    local tab = { source = { kind = "authors" }, view_level1 = "list", view_level2 = "covers" }
+    assert(viewMode{ chip_mode = M, tab = tab } == "list")
+    assert(viewMode{ chip_mode = M, tab = tab, expanded = true } == "list")
+    assert(viewMode{ chip_mode = M, tab = tab, in_folder = true } == "covers")
+    -- A level may be Spines, and a catalogue degrades it to covers as a pin.
+    assert(viewMode{ chip_mode = M, in_folder = true,
+                     tab = { source = { kind = "all" }, view_level2 = "spines" } } == "spines")
+    assert(viewMode{ chip_mode = M,
+                     tab = { source = { kind = "opds" }, view_level1 = "spines" } } == "covers")
+end)
+
+-- Issue 588: a fetch-mode source that opted in (spinesOk) keeps a Spines
+-- pin; one that did not still shows covers, as a catalogue does.
+t.test("a Spines pin stands on a fetch-mode source that opted in, not on one that did not", function()
+    assert(viewMode{ chip_mode = ViewMode.SPINES, tab = { source = { kind = "orbit" } } } == "spines",
+        "an opted-in source lost its spines")
+    assert(viewMode{ chip_mode = ViewMode.SPINES, tab = { source = { kind = "komga" } } } ~= "spines",
+        "a source that did not opt in got spines")
+    assert(viewMode{ chip_mode = ViewMode.SPINES, tab = { source = { kind = "opds" } } } ~= "spines")
+end)
+
+t.test("a level's button steps covers > list > spines > covers, no spines for a catalogue", function()
+    local n = ViewMode.nextLevelMode
+    assert(n(nil, 1) == "list", "Level 1 starts on covers")
+    assert(n(nil, 2) == "spines", "Level 2 starts on list")
+    assert(n("spines", 1) == "covers")
+    assert(n("list", 2, true) == "covers", "a catalogue skips spines")
+    assert(ViewMode.levelMode("nonsense", 2) == "list", "an unknown value is the level's default")
 end)
 
 t.test("search results have their own mode, covers by default", function()
@@ -221,6 +262,11 @@ local function flip(opts)
                 return {
                     load = function() return tabs end,
                     save = function(t) saved = t end,
+                    getById = function(id)
+                        for _i, t in ipairs(tabs) do
+                            if t.id == id then return t end
+                        end
+                    end,
                 }
             end
             return { new = function(_s, t) return t end }
@@ -246,7 +292,8 @@ local function flip(opts)
         _rebuild = function(s2) rebuilt = rebuilt + 1 end,
         _setCursorToShow = function() end,
         _globalIndexOfFilepath = function() return nil end,
-        _isListMode = function() return opts.is_list == true end,
+        _isListMode  = function() return opts.is_list == true end,
+        _isSpineMode = function() return opts.is_spines == true end,
         _isSearchResults = function(s2)
             local tip = s2._drilldown_path
                         and s2._drilldown_path[#s2._drilldown_path]
@@ -258,7 +305,7 @@ local function flip(opts)
     return tabs, saved, rebuilt, notices, pickers, search_writes
 end
 
-t.test("the hold pins the current chip to the OTHER mode", function()
+t.test("the hold cycles the chip: covers -> list -> spines -> covers", function()
     local tabs, saved, rebuilt = flip{ chip = "home", is_list = false }
     assert(saved ~= nil, "the pin must be persisted through TabModel.save")
     eq(tabs[1][ViewMode.CHIP_KEY], ViewMode.LIST,
@@ -267,8 +314,23 @@ t.test("the hold pins the current chip to the OTHER mode", function()
 
     local tabs2 = { { id = "home", [ViewMode.CHIP_KEY] = ViewMode.LIST } }
     flip{ chip = "home", is_list = true, tabs = tabs2 }
-    eq(tabs2[1][ViewMode.CHIP_KEY], ViewMode.COVERS,
-        "list on screen: the hold pins Covers")
+    eq(tabs2[1][ViewMode.CHIP_KEY], ViewMode.SPINES,
+        "list on screen: the hold pins Spines")
+
+    local tabs3 = { { id = "home", [ViewMode.CHIP_KEY] = ViewMode.SPINES } }
+    flip{ chip = "home", is_spines = true, tabs = tabs3 }
+    eq(tabs3[1][ViewMode.CHIP_KEY], ViewMode.COVERS,
+        "spines on screen: the hold pins Covers")
+end)
+
+t.test("an OPDS chip's cycle skips Spines", function()
+    -- The style is disabled for catalogues everywhere else (the Shelf style
+    -- dialog hides the radio); the gesture must not be the back door.
+    local tabs = { { id = "cat", [ViewMode.CHIP_KEY] = ViewMode.LIST,
+                     source = { kind = "opds" } } }
+    flip{ chip = "cat", is_list = true, tabs = tabs }
+    eq(tabs[1][ViewMode.CHIP_KEY], ViewMode.COVERS,
+        "OPDS list on screen: the hold pins Covers, never Spines")
 end)
 
 t.test("the hold writes THIS chip and leaves the others alone", function()
@@ -307,8 +369,12 @@ end)
 -- A method WITH arguments, so it needs the general form of the extractor.
 
 local function methodWithArgs(name, env)
-    local args, body = src:match("\nfunction BookshelfWidget:" .. name
-        .. "%((.-)%)\n(.-)\nend\n")
+    local pat = "\nfunction BookshelfWidget:" .. name .. "%((.-)%)\n(.-)\nend\n"
+    local args, body = src:match(pat)
+    if not body then
+        -- the widget's OPDS methods are kept in a file of their own
+        args, body = io.open("lib/bookshelf_widget_opds.lua"):read("*a"):match(pat)
+    end
     assert(body, "could not find BookshelfWidget:" .. name .. " - renamed?")
     local sig = "self" .. (args ~= "" and (", " .. args) or "")
     return compile("return function(" .. sig .. ")\n" .. body .. "\nend",
@@ -336,8 +402,12 @@ local function chipValue(self_tbl, chip_own, default)
         end,
         BookshelfSettings = { read = function() return default end },
         type = type,
+        ViewMode = ViewMode,
     }
     local f = methodWithArgs("_chipListValue", env)
+    -- Level 1: the per-level split has its own suite
+    -- (_test_list_density_levels.lua).
+    self_tbl._autoLevel = self_tbl._autoLevel or function() return 1 end
     return f(self_tbl, "list_columns")
 end
 

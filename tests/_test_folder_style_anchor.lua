@@ -32,6 +32,13 @@ local body = src:match(
     "\nfunction Editor:_pickGroupDisplay%(draft, on_change, chrome%)\n(.-)\nend\n")
 assert(body, "could not find Editor:_pickGroupDisplay - renamed?")
 
+-- The placement moved out of this function and into a module-local shared by
+-- every chip picker. Extracted too, rather than stubbed: the arithmetic is
+-- what this suite is about, and a stub would pass while the real one crashed
+-- KOReader again.
+local anchor_src = src:match("\n(local function _highAnchor%(get_dialog%)\n.-\nend)\n")
+assert(anchor_src, "could not find _highAnchor - renamed?")
+
 -- A PW5: 1236x1648 at 264 DPI, where scaleBySize(1) is about 2px.
 local SCREEN_W, SCREEN_H = 1236, 1648
 -- What ButtonDialog would lay this dialog out at: its default width factor is
@@ -112,6 +119,7 @@ local env = {
     _ = function(s) return s end,
     -- Upvalues of the real module that the extracted function closes over.
     ViewMode = ViewMode,
+    TabModel = { isShelves = function() return false end },
     Screen = {
         getWidth     = function() return SCREEN_W end,
         getHeight    = function() return SCREEN_H end,
@@ -146,10 +154,44 @@ local env = {
         if mod == "lib/bookshelf_settings_store" then
             return { isTrue = function() return false end }
         end
+        -- The Theme row (a top-level shelf's own theme).
+        if mod == "lib/bookshelf_theme_pack" then
+            return { MINE = "mine", themeName = function(v) return tostring(v) end,
+                     packOf = function() return nil end, rescan = function() end,
+                     choiceList = function() return {} end, choiceLabel = function() return "" end }
+        end
         error("picker required an unexpected module: " .. tostring(mod))
     end,
 }
 env._G = env
+-- Outside a shelf editor, Editor._menu is a ButtonDialog, shown.
+env.Editor = {
+    _menu = function(spec)
+        local d = env.ButtonDialog:new(spec)
+        if env.UIManager and env.UIManager.show then env.UIManager:show(d) end
+        return d
+    end,
+    _closeMenu = function(d)
+        if env.UIManager and env.UIManager.close then env.UIManager:close(d) end
+    end,
+}
+-- lib/bookshelf_space's rule, against the stub screen above.
+env.Space = { px = function(n)
+    return math.min(env.Screen:scaleBySize(n),
+                    math.ceil(n * math.min(SCREEN_W, SCREEN_H) / 600))
+end }
+
+-- Compiled in the same environment, so its Screen and math are the test's.
+env._highAnchor = (function()
+    local f
+    if _G.setfenv then
+        f = assert(_G.loadstring(anchor_src .. "\nreturn _highAnchor"))
+        _G.setfenv(f, env)
+    else
+        f = assert(load(anchor_src .. "\nreturn _highAnchor", "_highAnchor", "t", env))
+    end
+    return f()
+end)()
 
 local function compile(code)
     if _G.setfenv then
@@ -164,7 +206,9 @@ local run = compile("local self, draft, on_change, chrome = ...\n" .. body)
 -- Open the picker and hand back its anchor's two return values.
 local function openAnchor(draft)
     shown = nil
-    run({}, draft or {}, nil, nil)
+    -- self is Editor; only its Text below covers row is reached from here
+    -- (_test_shelf_cover_text drives that).
+    run({ _coverTextRow = function() return {} end }, draft or {}, nil, nil)
     assert(shown, "the picker showed no dialog")
     assert(type(shown.anchor) == "function",
            "the picker's anchor is no longer a function")

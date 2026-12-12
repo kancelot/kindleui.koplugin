@@ -62,7 +62,11 @@ function SeriesStack:init()
     self.dimen = Geom:new{ w = self.width, h = self.height }
     local books = self.series and self.series.books
     local front = books and books[1]
-    local stack_name = self.series and self.series.series_name or ""
+    -- label first: the calibre-style trailing article is flipped there
+    -- ("Dark Tower, The" -> "The Dark Tower"), while series_name stays raw so
+    -- the shelf's sort order is unaffected. See _flipTrailingArticle.
+    local stack_name = self.series
+        and (self.series.label or self.series.series_name) or ""
     -- How this tile draws itself (bookshelf_stack_display), resolved by the
     -- caller from the active chip's override or the library default. DIVIDER
     -- reproduces the shipped tile exactly.
@@ -99,8 +103,22 @@ function SeriesStack:init()
     -- as shelf_row does for a book. Without this the card kept the capped
     -- height and the cover stretched to fill it -- tall and narrow on device.
     local card_y = 0
+    -- Custom stack image (#70 extension), resolved here rather than where it
+    -- is drawn (below) because it decides the card's shape as well.
+    local custom_image_path
+    if want_art and stack_kind and stack_name ~= "" then
+        custom_image_path = ImageSource.resolveStackImage(stack_kind, stack_name)
+    end
     if BookshelfSettings.isTrue("true_cover_aspect") and not show_cardboard then
-        local _front = front
+        -- A stack with its own image takes that image's shape rather than its
+        -- front book's, as a folder does (issue 402).
+        -- An author's photo is the exception: it is cropped to a book
+        -- cover's 2:3 (no size tag), so every author card is one shape.
+        local tag = custom_image_path and stack_kind ~= "author"
+                    and ImageSource.imageSizeTag
+                    and ImageSource.imageSizeTag(custom_image_path)
+        local _front = (custom_image_path and stack_kind == "author") and {}
+                       or (tag and { cover_sizetag = tag }) or front
         if _front then
             art_h = SpineWidget.trueAspectBoxHeight(art_w, _front, art_h)
         end
@@ -124,17 +142,29 @@ function SeriesStack:init()
     -- cardboard overlay. The cover_bb is owned by ImageSource's
     -- cache; pass cover_bb_disposable=false so SpineWidget doesn't
     -- free it on teardown.
-    local custom_image_path
-    if want_art and stack_kind and stack_name ~= "" then
-        custom_image_path = ImageSource.resolveStackImage(stack_kind, stack_name)
-    end
 
     -- Built up front so cover_floor -- the slot-local y where the cardboard
     -- body begins -- is known before the representative cover renders.
+    -- Same reservation the cover is using, so the cardboard keeps sharing its
+    -- right and bottom edges. See the note on the matching call in
+    -- bookshelf_folder_stack: this mirrors SpineWidget:_cardDimensions,
+    -- including the Text-style carve-out that keeps the reservation even with
+    -- shadows off.
+    local BookshelfSettings = require("lib/bookshelf_settings_store")
+    local no_shadow  = BookshelfSettings.read("cover_no_shadow", false) == true
+    local cover_flat = StackDisplay.isTextOnly(display_mode)
+    -- A stack keeps its shadow whatever the global setting (#362): the greys
+    -- are the stack's depth cue, not a shadow cast on the page. Keeping the
+    -- RESERVATION here is what leaves the cover room to cast it.
+    local keep_shadow = cover_flat or display_mode == StackDisplay.STACK
+    local shadow_res = (no_shadow and not keep_shadow) and 0
+                       or FolderCard.SHADOW_OFFSET
+
     local folder_widget, label_widget, cover_floor = FolderCard.build{
-        width  = art_w,
-        height = self.height,
-        label  = stack_name,
+        width          = art_w,
+        height         = self.height,
+        label          = stack_name,
+        shadow_reserve = shadow_res,
     }
 
     -- Book layer: full-slot SpineWidget for the representative cover.
@@ -142,9 +172,19 @@ function SeriesStack:init()
     if custom_image_path then
         local slot_w = self.width - FolderCard.SHADOW_OFFSET
         local slot_h = self.height - FolderCard.SHADOW_OFFSET
-        local bb = ImageSource.loadImage(custom_image_path, slot_w, slot_h)
+        local bb
+        if stack_kind == "author" then
+            -- An author's photo is cropped to the card, a book cover's
+            -- shape (ImageSource.loadImageCover), built at the card's box so
+            -- the card does not stretch it again.
+            bb = ImageSource.loadImageCover(custom_image_path,
+                art_w - FolderCard.SHADOW_OFFSET, art_h - FolderCard.SHADOW_OFFSET)
+        else
+            bb = ImageSource.loadImage(custom_image_path, slot_w, slot_h)
+        end
         if bb then
             book_widget = SpineWidget:new{
+                force_shadow     = (display_mode == StackDisplay.STACK) or nil,
                 book = {
                     title     = stack_name,
                     has_cover = true,
@@ -169,6 +209,7 @@ function SeriesStack:init()
             -- disposable = true: unlike the ImageSource path, this buffer was
             -- composed for this widget alone and nothing else references it.
             book_widget = SpineWidget:new{
+                force_shadow     = (display_mode == StackDisplay.STACK) or nil,
                 book = { title = stack_name, has_cover = true },
                 cover_bb            = bb,
                 cover_bb_disposable = true,
@@ -192,6 +233,7 @@ function SeriesStack:init()
             -- (cover_align_top), floored at cover_floor so it always reaches
             -- under the cardboard.
             book_widget = SpineWidget:new{
+                force_shadow     = (display_mode == StackDisplay.STACK) or nil,
                 book             = front,
                 width            = art_w,
                 height           = art_h,
@@ -209,11 +251,14 @@ function SeriesStack:init()
                 min_cover_h      = show_cardboard and cover_floor or nil,
                 is_selected      = self.is_selected,
                 is_bulk_selected = self.is_bulk_selected,
+                -- A source's title with something of it downloaded.
+                mark_downloaded  = SpineWidget.wantsDownloadedMark(self.series) or nil,
             }
         else
             -- Empty group: SpineWidget's fallback path with the group name
             -- as the title (analogous to FolderStack's empty-folder path).
             book_widget = SpineWidget:new{
+                force_shadow     = (display_mode == StackDisplay.STACK) or nil,
                 book             = { title = stack_name },
                 -- Text style reads as a button, not a book (see flat_card).
                 flat_card        = StackDisplay.isTextOnly(display_mode),
