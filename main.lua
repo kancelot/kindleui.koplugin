@@ -183,7 +183,7 @@ local function _cleanLegacyLayout()
     local ok_lfs, lfs = pcall(require, "libs/libkoreader-lfs")
     if not ok_lfs or not lfs or not lfs.dir then return end
     local DataStorage = require("datastorage")
-    local plugin_dir = DataStorage:getDataDir() .. "/plugins/bookshelf.koplugin"
+    local plugin_dir = DataStorage:getDataDir() .. "/plugins/kindleui.koplugin"
     local ok, iter, dir_obj = pcall(lfs.dir, plugin_dir)
     if not ok or type(iter) ~= "function" then return end
     local removed = 0

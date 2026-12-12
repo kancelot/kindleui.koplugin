@@ -13,9 +13,17 @@ local _last_check_time = nil  -- os.time() of last successful or attempted check
 local _check_in_flight = false
 local CHECK_INTERVAL = 3600   -- 1 hour
 
+-- This fork always lives in plugins/kindleui.koplugin. It must never read
+-- from or write to plugins/bookshelf.koplugin (the upstream plugin).
+local function pluginDir()
+    local DataStorage = require("datastorage")
+    return DataStorage:getDataDir() .. "/plugins/kindleui.koplugin"
+end
+Updater._pluginDir = pluginDir
+
 -- Unpack a downloaded .zip into `dest`, stripping the archive's single
 -- top-level directory (release/GitHub zips wrap everything in
--- bookshelf.koplugin/ or bookshelf.koplugin-<branch>/).
+-- kindleui.koplugin/ or a <repo>-<branch>/ folder).
 --
 -- Extract via the core ffi/archiver (libarchive) -- the API KOReader itself
 -- uses (e.g. its dictionary downloader). We used to call Device:unpackArchive,
@@ -57,10 +65,9 @@ end
 Updater._unpackStripRoot = unpackStripRoot
 
 function Updater.getInstalledVersion()
-    local DataStorage = require("datastorage")
-    local meta_path = DataStorage:getDataDir() .. "/plugins/bookshelf.koplugin/_meta.lua"
+    local meta_path = pluginDir() .. "/_meta.lua"
     local ok_meta, meta = pcall(dofile, meta_path)
-    return (ok_meta and meta and meta.version) or "unknown"
+    return (ok_meta and type(meta) == "table" and meta.version) or "unknown"
 end
 
 local function parseVersion(v)
@@ -324,7 +331,7 @@ function Updater.install(zip_url, old_version, new_version, on_success, error_la
         if lfs.attributes(cache_dir, "mode") ~= "directory" then
             lfs.mkdir(cache_dir)
         end
-        local zip_path = cache_dir .. "/bookshelf.koplugin.zip"
+        local zip_path = cache_dir .. "/kindleui.koplugin.zip"
 
         -- Try LuaSocket first, fall back to curl
         local downloaded = false
@@ -344,7 +351,7 @@ function Updater.install(zip_url, old_version, new_version, on_success, error_la
                         url = zip_url,
                         method = "GET",
                         headers = {
-                            ["User-Agent"] = "KOReader-Bookshelf/" .. old_version,
+                            ["User-Agent"] = "KOReader-KindleUI/" .. old_version,
                         },
                         sink = ltn12.sink.file(file),
                         redirect = true,
@@ -381,8 +388,8 @@ function Updater.install(zip_url, old_version, new_version, on_success, error_la
             return
         end
 
-        -- Extract to plugin directory (strip root folder from ZIP)
-        local plugin_path = DataStorage:getDataDir() .. "/plugins/bookshelf.koplugin"
+        -- Extract into plugins/kindleui.koplugin (strip root folder from ZIP)
+        local plugin_path = pluginDir()
         local ok, err = unpackStripRoot(zip_path, plugin_path)
         pcall(os.remove, zip_path)
 
@@ -405,7 +412,7 @@ function Updater.install(zip_url, old_version, new_version, on_success, error_la
 
         -- Restart KOReader to load the new version
         UIManager:show(ConfirmBox:new{
-            text = _("Bookshelf updated to v") .. new_version .. ".\n\n" ..
+            text = _("KindleUI updated to v") .. new_version .. ".\n\n" ..
                 _("Restart KOReader now?"),
             ok_text = _("Restart"),
             ok_callback = function()
@@ -474,3 +481,4 @@ function Updater.installLatestStable(on_success)
 end
 
 return Updater
+
