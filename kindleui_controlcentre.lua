@@ -537,10 +537,19 @@ function ControlCentre:_buildToggles()
             label = _("Sync"),
             active = false,
             on_tap = function()
-                -- "XtreaderSync" is registered by a sibling plugin, not by
-                -- KOReader. If that plugin is absent nothing consumes the event
-                -- and the tap is a no-op, which is the intended fallback.
-                self:_dispatch(Event:new("XtreaderSync"))
+                -- Same action as Progress sync -> "Push progress from this device now"
+                -- (kosync.koplugin: onKOSyncPushProgress -> updateProgress(true, true)),
+                -- so KOReader itself shows "Progress has been pushed." or the error
+                -- dialog. KOSync only exists inside ReaderUI, hence the document check.
+                if self.ui and self.ui.document then
+                    self:_dispatch(Event:new("KOSyncPushProgress"))
+                else
+                    local InfoMessage = require("ui/widget/infomessage")
+                    UIManager:show(InfoMessage:new{
+                        text = _("Open a book to sync its reading progress."),
+                        timeout = 3,
+                    })
+                end
             end,
         },
         {
